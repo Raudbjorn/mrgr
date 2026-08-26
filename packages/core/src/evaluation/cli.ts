@@ -16,6 +16,7 @@ import {
 import {
 	assertMinimumGitVersion,
 	baselineId,
+	type ConflictStyle,
 	gitVersion,
 	MINIMUM_GIT_VERSION,
 } from "./git.js";
@@ -39,8 +40,8 @@ import {
 const HELP = `WP0 merge forensics
 
 Usage:
-  pnpm wp0 scan <owner/repo...> --out FILE [--host github.com] [--cache DIR] [--since ISO] [--jobs 4] [--refresh]
-  pnpm wp0 scan-local <path...> --out FILE [--since ISO] [--rev RANGE] [--jobs 4]
+  pnpm wp0 scan <owner/repo...> --out FILE [--host github.com] [--cache DIR] [--since ISO] [--jobs 4] [--refresh] [--conflict-style diff3]
+  pnpm wp0 scan-local <path...> --out FILE [--since ISO] [--rev RANGE] [--jobs 4] [--conflict-style diff3]
   pnpm wp0 report FILE [--baseline ID]
   pnpm wp0 materialize FILE --out FILE [--baseline ID] [--cache DIR]
   pnpm wp0 --help
@@ -58,6 +59,7 @@ interface ScanTarget {
 
 interface ScanOptions {
 	out: string;
+	conflictStyle?: ConflictStyle;
 	since?: string;
 	jobs: number;
 	revRange?: string;
@@ -155,6 +157,18 @@ function validateIsoDate(
 	return ok(value);
 }
 
+function validateConflictStyle(
+	value: unknown,
+	operation: string,
+): Result<ConflictStyle | undefined> {
+	if (value === undefined) return ok(undefined);
+	if (value !== "diff3" && value !== "zdiff3")
+		return usageError(operation, "--conflict-style must be diff3 or zdiff3", {
+			conflictStyle: typeof value === "string" ? value : null,
+		});
+	return ok(value);
+}
+
 function validateInputs(
 	positionals: readonly string[],
 	operation: string,
@@ -213,11 +227,13 @@ async function processCandidate(
 	target: ScanTarget,
 	rawGitVersion: string,
 	baseline: string,
+	conflictStyle?: ConflictStyle,
 ): Promise<CorpusRecordV2> {
 	const replay = await replayCandidate(
 		target.repository,
 		target.candidate,
 		rawGitVersion,
+		{ conflictStyle },
 	);
 	if (!replay.ok)
 		return candidateErrorRecord(target, rawGitVersion, baseline, replay.error);
@@ -265,7 +281,7 @@ async function runScan(
 		MINIMUM_GIT_VERSION,
 	);
 	if (!supported.ok) return supported;
-	const baseline = baselineId(rawVersion.value);
+	const baseline = baselineId(rawVersion.value, options.conflictStyle);
 	const resume = await loadResumeKeys(options.out);
 	if (!resume.ok) return resume;
 	const targets: ScanTarget[] = [];
@@ -300,7 +316,12 @@ async function runScan(
 	const outcomes = await boundedPool(targets, options.jobs, async (target) => {
 		let record: CorpusRecordV2;
 		try {
-			record = await processCandidate(target, rawVersion.value, baseline);
+			record = await processCandidate(
+				target,
+				rawVersion.value,
+				baseline,
+				options.conflictStyle,
+			);
 		} catch {
 			record = candidateErrorRecord(target, rawVersion.value, baseline, {
 				kind: "unsupported",
@@ -351,12 +372,14 @@ function parseScan(
 					since: { type: "string" },
 					jobs: { type: "string", default: "4" },
 					refresh: { type: "boolean", default: false },
+					"conflict-style": { type: "string" },
 				}
 			: {
 					out: { type: "string" },
 					since: { type: "string" },
 					rev: { type: "string", default: "--all" },
 					jobs: { type: "string", default: "4" },
+					"conflict-style": { type: "string" },
 				},
 	);
 	if (!parsed.ok) return parsed;
@@ -376,10 +399,16 @@ function parseScan(
 			return usageError(operation, "--rev must be one Git argument");
 		revRange = rev.value;
 	}
+	const conflictStyle = validateConflictStyle(
+		parsed.value.values["conflict-style"],
+		operation,
+	);
+	if (!conflictStyle.ok) return conflictStyle;
 	return ok({
 		inputs: inputs.value,
 		options: {
 			out: out.value,
+			conflictStyle: conflictStyle.value,
 			since: since.value,
 			jobs: jobs.value,
 			revRange,

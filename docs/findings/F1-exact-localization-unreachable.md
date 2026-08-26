@@ -1,6 +1,6 @@
 # F1 — Exact localization is unreachable on real repositories
 
-**Status:** confirmed, unfixed. Blocks any downstream consumer of `materialize`.
+**Status:** confirmed, **fixed** by parameterizing the conflict style. See *Resolution*.
 **Found:** while assembling the H0 conflict corpus, by running the tool rather than reading it.
 
 ## Observation
@@ -50,3 +50,63 @@ Setting the flag is one argument. Its consequences are not:
 3. `diff3` versus `zdiff3` is a separate choice. The source research and the fixture both use `diff3`; `zdiff3` compacts common lines out of the base section and would change what `localize.ts` sees.
 
 Recorded here rather than fixed, because the choice between amending the carried instrument and wrapping it changes what `@mrgr/core` is.
+
+---
+
+## Resolution
+
+Conflict style is now an **option**, not a hardcoded default. `ReplayOptions.conflictStyle`
+threads through `replayCandidate` into the `merge-tree` invocation, delivered as a
+`git -c` override via a new `RunGitOptions.config` field rather than by splicing
+into `args` — so `operationName` still sees the subcommand and error labels stay
+`git merge-tree` instead of degrading to `git`.
+
+`baselineInput()` takes the style into account, so the corpora say which
+replay produced them:
+
+| Invocation | `baselineId` |
+|---|---|
+| default (unchanged) | `89218aca…09cf` — **byte-identical to before this change** |
+| `--conflict-style diff3` | `e2dea6a7…3509` |
+| `--conflict-style zdiff3` | `29d597db…4360` |
+
+Omitting the option reproduces the original baseline input exactly, so every
+corpus produced before this option existed keeps its identity and stays
+comparable. Opting in produces a distinct baseline, because a different replay
+was run — which is what the baseline is for.
+
+### Measured effect, same repository, same 90 candidates
+
+| | default | `--conflict-style diff3` |
+|---|---|---|
+| exact localized regions | **0** | **377** |
+| ambiguous regions | 15 | 70 |
+| unsupported regions | 2 | 2 |
+| exact resolution classes | all zero | ours 257 · theirs 2 · base 28 · deleted 2 · novel 88 |
+| deterministic ambiguity floor | not measurable | 0/377 |
+| `materialize` output records | 0 | **377** |
+
+The materialized records are real base/ours/theirs/resolution quadruples across
+6 merges and 12 paths — the input H0 needs and could not previously obtain.
+
+### Cost
+
+Three carried files changed: `git.ts`, `replay.ts`, `cli.ts`. The
+byte-identical extraction property for those three ends here, deliberately and
+on the record: `scripts/verify-carried.sh` named exactly those three before the
+manifest was updated with `--update`. The other 21 files are untouched. All 120
+carried tests still pass without modification, which is the evidence that the
+change is additive rather than behavioural.
+
+### Not fixed
+
+- The default remains the style that yields 0% exact localization. That is the
+  conservative choice and it is now a choice rather than an oversight, but
+  anyone invoking the tool without the flag still gets no exact evidence.
+- No test covers the diff3 path end to end. `build-e2e-fixture.ts` sets the
+  style inside the fixture repo, which is the configuration that hid this in
+  the first place; a test that exercises `--conflict-style` through the CLI
+  against a fixture that does *not* set it is still owed.
+- `zdiff3` is accepted and produces a distinct baseline, but has not been
+  exercised against `localize.ts`. It compacts common lines out of the base
+  section and may parse differently.

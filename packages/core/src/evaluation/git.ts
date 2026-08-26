@@ -36,8 +36,21 @@ export interface GitOutput {
 	stderrText(): string;
 }
 
+/**
+ * Conflict styles that emit a base section. `localize.ts` needs the `|||||||`
+ * block to recover the merge base's side of a region; Git's default `merge`
+ * style omits it, so an unset style yields no exact localization at all.
+ */
+export type ConflictStyle = "diff3" | "zdiff3";
+
 export interface RunGitOptions {
 	gitBinary?: string;
+	/**
+	 * Per-invocation `git -c key=value` overrides. Passed here rather than in
+	 * `args` so that `operationName` still sees the subcommand, and so the
+	 * isolated environment stays the only other source of configuration.
+	 */
+	config?: Readonly<Record<string, string>>;
 	timeoutMs?: number;
 	maxOutputBytes?: number;
 	acceptedExitCodes?: readonly number[];
@@ -114,7 +127,10 @@ export function runGit(
 	}
 
 	return new Promise((resolve) => {
-		const child = spawn(options.gitBinary ?? "git", [...args], {
+		const configArgs = Object.entries(options.config ?? {}).flatMap(
+			([key, value]) => ["-c", `${key}=${value}`],
+		);
+		const child = spawn(options.gitBinary ?? "git", [...configArgs, ...args], {
 			cwd,
 			detached: process.platform !== "win32",
 			env: buildGitEnvironment(options.inheritedEnvironment),
@@ -263,18 +279,33 @@ export function assertMinimumGitVersion(
 	return ok(undefined);
 }
 
-export function baselineInput(rawGitVersion: string): string {
+/**
+ * A conflict style changes what `merge-tree` writes into a conflicted blob, so
+ * it changes what was replayed and must change the baseline. Omitting it
+ * reproduces the original input byte-for-byte, so corpora produced before this
+ * option existed keep their baseline IDs and stay comparable.
+ */
+export function baselineInput(
+	rawGitVersion: string,
+	conflictStyle?: ConflictStyle,
+): string {
 	return JSON.stringify({
 		schemaVersion: SCHEMA_VERSION,
 		gitVersion: rawGitVersion,
 		environmentPolicy: "isolated-v1",
-		replayCommand: "merge-tree --write-tree --messages -z P1 P2",
+		replayCommand:
+			conflictStyle === undefined
+				? "merge-tree --write-tree --messages -z P1 P2"
+				: `-c merge.conflictStyle=${conflictStyle} merge-tree --write-tree --messages -z P1 P2`,
 		normalizationVersion: "v1",
 	});
 }
 
-export function baselineId(rawGitVersion: string): string {
+export function baselineId(
+	rawGitVersion: string,
+	conflictStyle?: ConflictStyle,
+): string {
 	return createHash("sha256")
-		.update(baselineInput(rawGitVersion))
+		.update(baselineInput(rawGitVersion, conflictStyle))
 		.digest("hex");
 }

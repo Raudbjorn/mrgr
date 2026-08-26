@@ -1,6 +1,6 @@
 import { inspectReplayPreflight, type RepositoryHandle } from "./acquire.js";
 import { OBJECT_GIT_TIMEOUT_MS } from "./acquire.js";
-import { runGit } from "./git.js";
+import { runGit, type ConflictStyle } from "./git.js";
 import { err, ok, type Result, type ToolError } from "./result.js";
 import type {
 	BaseReachabilityCount,
@@ -18,6 +18,13 @@ const STAGE_ENTRY =
 
 export interface ReplayOptions {
 	gitBinary?: string;
+	/**
+	 * When set, replay runs under this conflict style so that conflicted blobs
+	 * carry a base section. Without it every localized region is `ambiguous`,
+	 * because Git's default style writes no `|||||||` block. Changing this
+	 * changes the baseline — see `baselineInput`.
+	 */
+	conflictStyle?: ConflictStyle;
 }
 
 export interface ListCandidatesOptions extends ReplayOptions {
@@ -582,6 +589,9 @@ export async function replayCandidate(
 			acceptedExitCodes: [0, 1],
 			gitBinary: options.gitBinary,
 			timeoutMs: OBJECT_GIT_TIMEOUT_MS,
+			...(options.conflictStyle === undefined
+				? {}
+				: { config: { "merge.conflictStyle": options.conflictStyle } }),
 		},
 	);
 	if (!output.ok) return ok(replayError(base, output.error));
