@@ -1,13 +1,13 @@
 # M0 closure evidence
 
 Produced by `scripts/capture-evidence.sh` from a clean clone.
-This file describes commit `1942085bed08f6c2daeedb83b537c09f006b0327`, which is its own parent.
+This file describes commit `ed928032d4c2786988f1ec8a279975894f099553`, which is its own parent.
 
 | Field | Value |
 |---|---|
-| Commit | `1942085bed08f6c2daeedb83b537c09f006b0327` |
-| Tree | `b4f6d6242006d4beec77615553c59c5b7e5553a1` |
-| Archive SHA-256 | `274d26150018ec8279e677865b2cc3d6e79477b498c58bf02e1e6f51e4f78b72` |
+| Commit | `ed928032d4c2786988f1ec8a279975894f099553` |
+| Tree | `072e1d97f102ba2be49ad369481e8dd41f292815` |
+| Archive SHA-256 | `1c9f2412a8ecc9624f58c3177a7ee7c113414a1a801285ece947707a675079fe` |
 | node | `v25.1.0` |
 | pnpm | `11.3.0` |
 | git | `git version 2.55.0` |
@@ -23,7 +23,7 @@ devDependencies:
 + typescript 5.9.3
 + vitest 2.1.9
 
-Done in 534ms using pnpm v11.3.0
+Done in 497ms using pnpm v11.3.0
 ```
 
 ### pnpm -r typecheck
@@ -36,16 +36,16 @@ exit=0
 ### pnpm -r test
 
 ```
+ ✓ tests/evaluation/report.test.ts (5 tests) 3ms
  ✓ tests/evaluation/types.test.ts (4 tests) 3ms
- ✓ tests/evaluation/report.test.ts (5 tests) 4ms
  ✓ tests/evaluation/classify.test.ts (27 tests) 6ms
- ✓ tests/evaluation/corpus.test.ts (20 tests) 25ms
- ✓ tests/evaluation/localize.test.ts (10 tests) 89ms
- ✓ tests/evaluation/cli.test.ts (4 tests) 215ms
+ ✓ tests/evaluation/corpus.test.ts (20 tests) 23ms
+ ✓ tests/evaluation/localize.test.ts (10 tests) 88ms
+ ✓ tests/evaluation/cli.test.ts (4 tests) 208ms
  ✓ tests/evaluation/acquire.test.ts (20 tests) 321ms
- ✓ tests/evaluation/materialize.test.ts (8 tests) 321ms
- ✓ tests/evaluation/git.test.ts (9 tests) 430ms
- ✓ tests/evaluation/replay.test.ts (13 tests) 551ms
+ ✓ tests/evaluation/materialize.test.ts (8 tests) 337ms
+ ✓ tests/evaluation/git.test.ts (9 tests) 431ms
+ ✓ tests/evaluation/replay.test.ts (13 tests) 546ms
  Test Files  10 passed (10)
       Tests  120 passed (120)
 ```
