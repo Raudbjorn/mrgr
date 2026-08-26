@@ -1,43 +1,46 @@
 # mrgr
 
-**An agent-first toolkit for resolving merge conflicts across whole forks.**
-
-Deterministic localization in. Bounded agent adjudication in the middle. Deterministic verification out. Halting is a success mode.
+**Evidence, verification and provenance for fork-scale merges.**
+Bring your own adjudicator — human, script, or agent.
 
 ---
 
 ## What this is, and what it is not
 
-**mrgr does:** localize conflicts deterministically across an entire fork; assemble the evidence that decides a conflict, *including evidence outside the hunk*; run pluggable merge mechanisms with resolved-line accounting; verify against declared gates, baseline-normalized, under union semantics where both sides are declared; audit what a merge **deleted**, not only what it flagged; record every decision, halt and deferred contradiction as a replayable record.
+**mrgr does:** localize conflicts deterministically across a fork; assemble the evidence that decides a conflict, *including evidence outside the hunk*, with per-source provenance and retrieval status; run pluggable merge mechanisms recording every status layer; verify against declared gates, per-gate and baseline-normalized; audit what a merge **deleted**, independently of what it flagged; record every decision, halt and deferred contradiction as a replayable record.
 
-**mrgr does not:** resolve conflicts by itself, claim semantic correctness, infer developer intent, measure historical conflict incidence, replace a merge queue, or auto-merge anything.
+**mrgr does not:** resolve conflicts; constrain an adjudicator that has other write paths; claim semantic correctness; infer intent; prove that tests cover preserved features; measure historical conflict incidence; replace a merge queue.
 
-> **The agent adjudicates. mrgr constrains and records.**
+> **mrgr does not prevent a bad decision. It makes the decision, its inputs, and its omissions inspectable.**
 
-## Why an agent, and why a harness around it
+That is the honest ceiling. An adjudicator with ordinary shell and Git access can edit the tree directly and submit a valid record afterwards; mrgr would not notice. Real enforcement needs an exclusive acceptance boundary, which does not exist here and is not currently being built.
 
-Merge tools are pure functions of two files. That is a hard ceiling. For a *balanced structural* conflict — both sides comparable in scope and coherence — the information that decides it does not appear in either file. It is in the commit messages, the linked issues, the test suite, and the full base-to-tip diff on both branches. Merge-Bench measures the ceiling: frontier LLMs resolve **under 60%** of real conflicts correctly when handed the conflict alone. AgenticFlict measures why it now matters: a **27.67%** conflict rate across 142,652 agent-authored pull requests in 59,412 repositories.
+## Why a harness
 
-An agent can go and get the deciding information. What an agent cannot do unaided is stay honest about it. On real long-diverged forks:
+Merge tools are pure functions of two files. For a conflict where both sides are comparable in scope, the information that decides it is often not in either file — it is in the commit messages, linked issues, the test suite, and the base-to-tip diff on both branches. Whether feeding that to an adjudicator actually helps is an **open question this project treats as a hypothesis, not a premise** (see *Open questions* below): dependency-*selected* context has been shown to help, while naïvely appended adjacent context usually makes LLM resolution worse.
 
-- **Structured merge tops out near half, and drops as the fork ages.** On a 3,382-path fork, `git ort` auto-merged 39.95% and Mergiraf 52.07%. Of the 1,621 residue paths, **774 (47.7%) are in classes no content merger can touch** — Mergiraf cleared 0 of 494 modify/delete, 0 of 14 file-location, 0 of 5 rename/delete.
-- **Published structured-merge accuracy does not transfer to forks.** 80–84% on ordinary branch merges; **20–39%** on these, worst where the fork is oldest.
+What is not in question is that fork-scale merges fail in ways nothing currently reports. On real long-diverged forks:
+
+- **Structured merge tops out near half, and drops as the fork ages.** On a fork pair with **3,382 both-changed paths** (of **14,853** changed on either side), `git ort` auto-merged 39.95% and Mergiraf 52.07%. Of the 1,621 residue paths, **774 (47.7%) are in classes no content merger can touch** — Mergiraf cleared 0 of 494 modify/delete, 0 of 14 file-location, 0 of 5 rename/delete.
 - **A green oracle can be actively misleading.** One N-way composition silently resurrected four deleted test monoliths — **949,331 bytes, zero conflict markers**. It compiled, linted and passed. The only defence that worked was auditing what the merge *deleted*, independently of what it reported.
 - **A conflict count is not a completeness signal.** 62% of sampled conflicted files carried fork-only content merged cleanly *outside* every conflict region.
+- **The test suite does not constrain deferred contradictions by default.** Seam-scoped mutation found 5 of 6 policy-default constants surviving replacement with `""` — four behaviour-changingly, with no test failing.
 
-mrgr turns each of those into a tool contract an agent cannot skip: counts come from a tool and never from `wc -l`; the resurrection audit is a required gate; deferring a contradiction requires a pinning test that a mutation run actually kills; halt is always available, always cheap, and always reported in its own column.
+mrgr records each of those mechanically: counts come from parsed, deduplicated sets and never from `wc -l` of human-readable output; the resurrection audit derives candidates from the deleted-set relation rather than the merge's own conflict report; deferring a contradiction requires a pinning test that a mutation run actually kills; halt is a first-class outcome reported in its own column, never folded into success or failure.
 
 ## Status
 
-Pre-alpha. `@mrgr/core` is extracted and green; everything else is being built in order.
+Pre-alpha. One package exists. Everything else is gated on evidence, not scheduled.
 
 | Package | State |
 |---|---|
-| `@mrgr/core` — evidence, survey, merge-base, entities | **M0 done**: 12 modules carried, 120 tests passing, Apache-2.0, published surface |
-| `@mrgr/mechanisms` — `git_text` \| `gnu_diff3` \| `mergiraf` | planned |
-| `@mrgr/oracle` — gate vector, baseline, union-pass | planned |
-| `@mrgr/ledger` — decision \| halt \| debt \| resurrection | planned |
-| `@mrgr/agent` — MCP server, tool schemas | planned |
+| `@mrgr/core` — replay, localization, classification, corpus, materialize | **exists**: 12 modules carried verbatim from the WP0 instrument, 120 tests, Apache-2.0 |
+| survey / merge-base census | next |
+| `@mrgr/mechanisms` — `git_text` \| `gnu_diff3` \| `mergiraf` | gated |
+| `@mrgr/ledger` — decision \| halt \| debt \| resurrection | gated |
+| `@mrgr/oracle` — per-gate vector, baseline, multi-axis reporting | gated |
+| entity extraction | gated on its own boundary-quality study |
+| agent adapter (MCP and friends) | **deferred** until the harness works with a human adjudicator |
 
 ## Try the evidence layer
 
@@ -54,18 +57,35 @@ node packages/core/bin/mrgr-wp0.mjs materialize corpus.jsonl --out evidence.json
 
 The method mrgr encodes was validated on **one TypeScript/Electron codebase, n = 1**, five forks, one agent family, across four rounds. That study's own limits travel with this tool and are not softened here:
 
-- A preregistered sequential-vs-N-way topology contrast returned a **null**: *"N-way reduces deterministic repeated work on this subject; no replicated behavioural superiority was detected."*
+- A preregistered sequential-vs-N-way topology contrast returned a **null**, emitted verbatim by a script written before four of six arms existed. The round established that nothing displaced the null, not that it re-derived it.
 - The resurrection-visibility result is **exploratory** — it was not preregistered.
 - Auto-merge never reached the study's own ≥80% target in any round.
-- No p-values, no confidence intervals, no population inference exists anywhere in the corpus.
+- No p-values, confidence intervals, or population inference exist anywhere in the corpus.
 - **Cross-language generalization is untouched.** No Rust three-way conflict has ever been resolved by this pipeline.
 
 **mrgr generalizes the harness. It does not generalize the result.**
 
 Two approaches were tried and refuted, and are deliberately not built here: facade synthesis as a default unit (62 generated, 11 survived; on its best domain, 0 of 6 survived) and the `union` merge driver (88–96% of what it concatenated was resurrected base code; 21 of 24 audited files corrupt, 6 of those corruptions invisible to `tsc`).
 
+## Open questions
+
+Carried here rather than answered by assertion:
+
+1. Does selected outside-hunk evidence improve adjudication at matched model and cost? Does an unfiltered bundle make it worse?
+2. What are halt precision, recall, coverage, and expected utility — and at what wrong-vs-review cost ratio does halt pay for itself?
+3. Can any tool-only boundary actually be enforced? Today: no.
+4. Entity-boundary extraction quality, in any language.
+5. Whether short-lived agent-PR conflict distributions transfer to long-lived forks.
+
+### On the numbers people cite about this problem
+
+Two figures motivate work in this area and are routinely quoted without their denominators. Stated properly:
+
+- Merge-Bench reports frontier LLMs at **52.6% (all-language) to 62.5% (Java)** for Gemini. The metric is **normalized match to the developer's committed resolution** — not compilation, not semantic correctness, and the developer's own resolution is observed output rather than ground truth.
+- AgenticFlict reports a **27.67% conflict rate = 29,609 of 107,026 successfully simulated** agent-authored pull requests (142,652 was the candidate set; 35,626 were excluded). One agent accounts for **79.4% of the conflicts** — and also **69.0% of the simulated PRs**, at a 31.85% conflict rate of its own. The concentration figure is not a defect rate.
+
 ## License
 
 Apache-2.0. See [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE).
 
-`git`, `mergiraf` (GPL-3.0-or-later) and `diff3` are invoked as **external processes** over a documented file-and-exit-code contract. They are not linked, not vendored, and not distributed with this project.
+`git` is required. `mergiraf` (**GPL-3.0-only**) and `diff3` are planned mechanisms and will be invoked as **external processes** over a file-and-exit-code contract — not linked, not vendored, not distributed with this project.

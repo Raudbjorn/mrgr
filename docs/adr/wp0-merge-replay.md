@@ -1,8 +1,11 @@
 # WP0 merge-replay source note
 
+> Carried verbatim from the semantic-merge research tree. Only relative
+> links were repathed for this monorepo layout; no prose was changed.
+
 ## Result
 
-WP0 adopts the reviewed handoff's useful Git-level mechanisms but corrects its sampling, replay, localization, schema, and historical-claim faults. The implementation is TypeScript under [`src/evaluation`](../../src/evaluation/); the Python handoff was reviewed as design input. This note does not claim that Python source was copied or executed to produce the implementation or corpus.
+WP0 adopts the reviewed handoff's useful Git-level mechanisms but corrects its sampling, replay, localization, schema, and historical-claim faults. The implementation is TypeScript under [`src/evaluation`](../../packages/core/src/evaluation/); the Python handoff was reviewed as design input. This note does not claim that Python source was copied or executed to produce the implementation or corpus.
 
 ## Reviewed input
 
@@ -38,7 +41,7 @@ Useful source anchors:
 
 ## Commands and semantics adopted
 
-The current command shapes are authoritative; see [`acquire.ts`](../../src/evaluation/acquire.ts), [`replay.ts`](../../src/evaluation/replay.ts), and [`materialize.ts`](../../src/evaluation/materialize.ts).
+The current command shapes are authoritative; see [`acquire.ts`](../../packages/core/src/evaluation/acquire.ts), [`replay.ts`](../../packages/core/src/evaluation/replay.ts), and [`materialize.ts`](../../packages/core/src/evaluation/materialize.ts).
 
 | Purpose | Command shape | Semantics |
 | --- | --- | --- |
@@ -83,4 +86,4 @@ Before materialization, schema-v2 parsing validates every Git ObjectId as 40 or 
 | Treating a committed resolution as semantic ground truth | It is observed shipped output and may be mistaken or policy-driven. Semantic adjudication remains outside WP0. |
 | Historical lower-bound claim | Modern replay can add as well as miss conflicts relative to history. It measures neither historical incidence nor a bound on that incidence. |
 
-The resulting behavioral contract is specified in [Chapter 02](../chapters/02-wp0-measurement.md).
+The resulting behavioral contract is specified in [Chapter 02](02-wp0-measurement.md).

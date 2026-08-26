@@ -1,5 +1,8 @@
 # Chapter 00 — Scope and verdict
 
+> Carried verbatim from the semantic-merge research tree. Only relative
+> links were repathed for this monorepo layout; no prose was changed.
+
 ## Verdict first
 
 **WP0 now has a runnable TypeScript miner and evaluation tests.** It enumerates exact two-parent merge candidates, replays them under a pinned Git baseline, conservatively localizes conflict regions, classifies exact localized resolutions, writes resumable schema-v2 JSONL, reports explicit denominators, and locally materializes evaluator inputs.
@@ -24,7 +27,7 @@ A larger parser, graph database, language-specific IR, or model would not remove
 
 | Proposal part | Repository state | Claim boundary |
 | --- | --- | --- |
-| WP0 | Runnable TypeScript CLI in [`src/evaluation`](../../src/evaluation/) with tests in [`tests/evaluation`](../../tests/evaluation/). | Local fixture gate passed; no real ≥200-conflict result. |
+| WP0 | Runnable TypeScript CLI in [`src/evaluation`](../../packages/core/src/evaluation/) with tests in [`tests/evaluation`](../../packages/core/tests/evaluation/). | Local fixture gate passed; no real ≥200-conflict result. |
 | WP1 | Design/scaffold only. | No canonicalization work-package implementation or result. |
 | WP2 | Design/scaffold only. | No semantic detector implementation or result. |
 | WP3 | Design/scaffold only. | No anti-unification implementation or result. |
@@ -47,10 +50,10 @@ These limits are part of the result. Preserving them prevents a runnable measure
 
 | Artifact | Role |
 | --- | --- |
-| [Primary index](../INDEX.md) | Current status, navigation, quick start, and materialized evaluator fields. |
+| [Primary index](../../README.md) | Current status, navigation, quick start, and materialized evaluator fields. |
 | [Chapter 02 — WP0 measurement](02-wp0-measurement.md) | Behavioral specification, schema, equations, command surface, and interpretation limits. |
-| [WP0 merge-replay source note](../sources/wp0-merge-replay.md) | Reviewed Python-input provenance, adopted Git semantics, and rejected behaviors. |
-| [`src/evaluation`](../../src/evaluation/) | Runnable WP0 TypeScript implementation. |
-| [`tests/evaluation`](../../tests/evaluation/) | WP0 contract and generated-Git-graph tests. |
+| [WP0 merge-replay source note](wp0-merge-replay.md) | Reviewed Python-input provenance, adopted Git semantics, and rejected behaviors. |
+| [`src/evaluation`](../../packages/core/src/evaluation/) | Runnable WP0 TypeScript implementation. |
+| [`tests/evaluation`](../../packages/core/tests/evaluation/) | WP0 contract and generated-Git-graph tests. |
 
 Chapter 01 records conceptual foundations only. WP1–WP5 remain design-only until they gain real implementations and evidence.

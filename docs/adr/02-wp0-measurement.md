@@ -1,5 +1,8 @@
 # Chapter 02 — WP0 measurement
 
+> Carried verbatim from the semantic-merge research tree. Only relative
+> links were repathed for this monorepo layout; no prose was changed.
+
 ## Verdict
 
 **WP0 is runnable measurement code.** It can enumerate, replay, localize, classify, report, and locally materialize exact two-parent merge candidates. It has not produced a real ≥200-conflict corpus result, and it establishes no verdict for RQ1–RQ6. The disposable three-merge fixture verifies the pipeline contract, not the research hypotheses.
@@ -138,4 +141,4 @@ pnpm wp0 materialize corpus.jsonl \
 
 Materialization emits only exact regions. Before any Git object read, schema-v2 parsing validates every Git ObjectId and the baseline/config hashes described above. It then reopens the referenced repository and reads automatic and shipped blobs with `git show --end-of-options REVISION:PATH`. If that returns exit 128, `git rev-parse --verify --end-of-options REVISION^{tree}` distinguishes an existing revision with an absent path (`null`) from an unavailable revision (`not-found`). Materialization slices stored ranges and verifies raw/normalized digests, raw counts, triple keys, and resolution digests before writing source-bearing evaluator JSONL. `base`, `ours`, or `theirs` is `null` when its Git stage is absent. `base_reachability` is present only for single-base records. This output is intentionally local and potentially source-bearing; the canonical corpus remains coordinate-and-digest evidence.
 
-See the [reviewed source note](../sources/wp0-merge-replay.md) for command provenance and rejected behaviors, and the [primary index](../INDEX.md) for repository status.
+See the [reviewed source note](wp0-merge-replay.md) for command provenance and rejected behaviors, and the [primary index](../../README.md) for repository status.
