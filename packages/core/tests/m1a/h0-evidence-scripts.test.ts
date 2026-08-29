@@ -33,9 +33,9 @@ function writeJsonl(path: string, rows: readonly unknown[]): void {
 function triple(tripleKey: string): Record<string, unknown> {
 	return {
 		triple_key: tripleKey,
-		resolution: "resolved\n",
-		ours: "ours\n",
-		theirs: "theirs\n",
+		resolution: "shared ours\nshared theirs\nresolved\n",
+		ours: "shared ours\nours only\n",
+		theirs: "shared theirs\ntheirs only\n",
 	};
 }
 
@@ -129,12 +129,28 @@ describe.sequential("H0 baseline and aggregate producers", () => {
 		const aggregate = JSON.parse(
 			readFileSync(join(directory, "evidence/h0/aggregate.json"), "utf8"),
 		) as {
-			trivial_ceiling?: Record<string, { triples_total: number }>;
-			kill_condition: { met: boolean };
+			trivial_ceiling?: Record<string, { triples_total: number; correct: number }>;
+			kill_condition: { met: boolean; epsilon: number };
 			verdict: string;
 		};
 
 		expect(aggregate.trivial_ceiling?.["baseline-compose"]?.triples_total).toBe(1);
+		const baselineRows = readFileSync(
+			join(directory, "evidence/h0/baselines.json"),
+			"utf8",
+		)
+			.trim()
+			.split("\n")
+			.map((line) => JSON.parse(line) as { arm: string; reason_text: string });
+		const composeReasonMatches = baselineRows.filter(
+			(row) =>
+				row.arm === "baseline-compose" &&
+				row.reason_text.endsWith("isHistoricalMatch=true"),
+		).length;
+		expect(composeReasonMatches).toBe(
+			aggregate.trivial_ceiling?.["baseline-compose"]?.correct,
+		);
+		expect(aggregate.kill_condition.epsilon).toBe(0.05);
 		expect(aggregate.kill_condition.met).toBe(true);
 		expect(aggregate.verdict).toBe("null");
 	});

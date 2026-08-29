@@ -63,7 +63,7 @@ const loadResolutionByKey = (paths: string[]): Map<string, string> => {
 	return m;
 };
 
-const isHistoricalMatch = (decision: H0Record["decision"], resolution: string, ours: string, theirs: string): boolean => {
+export const isHistoricalMatch = (decision: H0Record["decision"], resolution: string, ours: string, theirs: string): boolean => {
 	const norm = (s: string) => s.replace(/\s+/g, "").trim();
 	const r = norm(resolution);
 	const o = norm(ours);
@@ -246,7 +246,7 @@ export const main = (): void => {
 	const selected = byArm["selected"] as ArmAggregate;
 	const fullBundle = byArm["full-bundle"] as ArmAggregate;
 	const compose = trivialCeiling["baseline-compose"] as ArmAggregate;
-	const EPSILON = 0.5;
+	const BASELINE_MARGIN = 0.05;
 	const bestModelWrongFraction = Math.min(
 		wrongFraction(hunkOnly),
 		wrongFraction(selected),
@@ -254,7 +254,7 @@ export const main = (): void => {
 	);
 	const composeWrongFraction = wrongFraction(compose);
 	const killConditionMet =
-		bestModelWrongFraction >= composeWrongFraction - EPSILON;
+		bestModelWrongFraction >= composeWrongFraction - BASELINE_MARGIN;
 
 	let verdict: "positive" | "null" | "inconclusive";
 	let verdictReason: string;
@@ -262,7 +262,7 @@ export const main = (): void => {
 		verdict = "null";
 		verdictReason =
 			`best model wrong fraction ${bestModelWrongFraction.toFixed(3)} does not beat ` +
-			`compose baseline ${composeWrongFraction.toFixed(3)} by ${EPSILON.toFixed(3)}`;
+			`compose baseline ${composeWrongFraction.toFixed(3)} by ${BASELINE_MARGIN.toFixed(3)}`;
 	} else if (selected.wrong < hunkOnly.wrong || fullBundle.wrong < hunkOnly.wrong) {
 		verdict = "positive";
 		verdictReason = `selected wrong=${selected.wrong}, full-bundle wrong=${fullBundle.wrong}, hunk-only wrong=${hunkOnly.wrong}; outside-arm evidence utility demonstrated.`;
@@ -282,7 +282,7 @@ export const main = (): void => {
 		trivial_ceiling: trivialCeiling,
 		cost_analysis: costAnalysis,
 		kill_condition: {
-			epsilon: EPSILON,
+			epsilon: BASELINE_MARGIN,
 			met: killConditionMet,
 			best_model_wrong_fraction: bestModelWrongFraction,
 			compose_wrong_fraction: composeWrongFraction,

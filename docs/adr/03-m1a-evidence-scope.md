@@ -42,6 +42,15 @@ deferred.
 Retiring them touches nothing: there is no file to modify and the carried gate
 is never involved.
 
+## H0 rerun baseline gate
+
+An H0 aggregate is `null` unless the best model arm's
+`wrong / (correct + wrong + halt)` fraction beats the aligned
+`baseline-compose` fraction by at least **0.05** (five percentage points).
+The margin is absolute on the `[0, 1]` fraction scale. Baseline and model arms
+must contain the same sampled triple keys before this comparison is valid.
+
+
 ## Related
 
 `triple_key` in the H0 corpus is a **content digest**, not an identity. It
