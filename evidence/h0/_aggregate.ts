@@ -1,10 +1,16 @@
-// evidence/h0/_aggregate.ts — derive aggregate.json from runs/*.jsonl
-import { readFileSync, writeFileSync, readdirSync } from "node:fs";
+// evidence/h0/_aggregate.ts — derive aggregate.json from one explicit H0_STAMP
+import { readFileSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
+import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const MODEL_ARMS = ["hunk-only", "selected", "full-bundle"] as const;
+const BASELINE_ARMS = ["baseline-keep_ours", "baseline-keep_theirs", "baseline-compose"] as const;
+type Arm = typeof MODEL_ARMS[number] | typeof BASELINE_ARMS[number];
 
 interface H0Record {
 	triple_id: string;
-	arm: "hunk-only" | "selected" | "full-bundle";
+	arm: Arm;
 	model: { name: string; sha: string };
 	run: number;
 	input_tokens: number;
@@ -146,71 +152,117 @@ const aggregate = (records: H0Record[], resolutions: Map<string, string>, triple
 	};
 };
 
-const main = () => {
-	const runsDir = "evidence/h0/runs";
-	const files = readdirSync(runsDir)
-		.filter((f) => f.endsWith(".jsonl") && !f.startsWith("_"))
-		.map((f) => `${runsDir}/${f}`)
-		.sort();
+const wrongFraction = (arm: ArmAggregate): number => {
+	const denominator = arm.correct + arm.wrong + arm.halt;
+	return denominator === 0 ? Infinity : arm.wrong / denominator;
+};
+
+const sameKeys = (records: H0Record[], expected: Set<string>): boolean => {
+	const actual = new Set(records.map((record) => record.triple_id));
+	return actual.size === expected.size && [...expected].every((key) => actual.has(key));
+};
+
+export const main = (): void => {
+	const stamp = process.env.H0_STAMP;
+	if (
+		stamp === undefined ||
+		!/^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z$/.test(stamp)
+	) {
+		throw new Error("H0_STAMP must be set to the model-run timestamp");
+	}
 
 	const resolutions = loadResolutionByKey([
 		"evidence/h0/triples-jq-diff3.jsonl",
 		"evidence/h0/triples-cli-diff3.jsonl",
 	]);
 	const triples = new Map<string, Triple>();
-	for (const p of [
+	for (const path of [
 		"evidence/h0/triples-jq-diff3.jsonl",
 		"evidence/h0/triples-cli-diff3.jsonl",
 	]) {
-		const text = readFileSync(p, "utf8").trim();
+		const text = readFileSync(path, "utf8").trim();
 		if (text === "") continue;
 		for (const line of text.split("\n")) {
-			const t = JSON.parse(line) as Triple;
-			triples.set(t.triple_key, t);
+			const triple = JSON.parse(line) as Triple;
+			triples.set(triple.triple_key, triple);
 		}
 	}
 
+	const modelRecords = new Map<typeof MODEL_ARMS[number], H0Record[]>();
+	let sampledKeys: Set<string> | undefined;
+	for (const arm of MODEL_ARMS) {
+		const records = loadRecords(`evidence/h0/runs/${arm}-${stamp}.jsonl`);
+		if (records.some((record) => record.arm !== arm)) {
+			throw new Error(`${arm}-${stamp}.jsonl contains another arm`);
+		}
+		if (sampledKeys === undefined) {
+			sampledKeys = new Set(records.map((record) => record.triple_id));
+		} else if (!sameKeys(records, sampledKeys)) {
+			throw new Error(`${arm}-${stamp}.jsonl has a different sampled triple set`);
+		}
+		modelRecords.set(arm, records);
+	}
+	if (sampledKeys === undefined || sampledKeys.size === 0) {
+		throw new Error("model run has no sampled triples");
+	}
+
+	const baselineRecords = loadRecords("evidence/h0/baselines.json");
+	const baselineByArm = new Map<typeof BASELINE_ARMS[number], H0Record[]>();
+	for (const arm of BASELINE_ARMS) {
+		const records = baselineRecords.filter((record) => record.arm === arm);
+		if (records.length === 0 || !sameKeys(records, sampledKeys)) {
+			throw new Error(`${arm} does not match the model run's sampled triple set`);
+		}
+		baselineByArm.set(arm, records);
+	}
+
 	const byArm: Record<string, ArmAggregate> = {};
-	for (const file of files) {
-		const records = loadRecords(file);
-		if (records.length === 0) continue;
-		const arm = records[0].arm;
+	for (const arm of MODEL_ARMS) {
+		const records = modelRecords.get(arm) as H0Record[];
 		byArm[arm] = aggregate(records, resolutions, triples);
 		console.log(`${arm}: ${records.length} records, ${byArm[arm].correct}c/${byArm[arm].wrong}w/${byArm[arm].halt}h tokens=${byArm[arm].tokens_total}`);
 	}
+	const trivialCeiling: Record<string, ArmAggregate> = {};
+	for (const arm of BASELINE_ARMS) {
+		const records = baselineByArm.get(arm) as H0Record[];
+		trivialCeiling[arm] = aggregate(records, resolutions, triples);
+	}
 
 	const costAnalysis: Record<string, { cost_wrong: number | null; cost_halt: number | null; ratio: number | null }> = {};
-	for (const [arm, agg] of Object.entries(byArm)) {
-		const cw = agg.wrong > 0 ? agg.tokens_total / agg.wrong : null;
-		const ch = agg.halt > 0 ? agg.tokens_total / agg.halt : null;
-		const ratio = cw !== null && ch !== null && ch > 0 ? cw / ch : null;
-		costAnalysis[arm] = { cost_wrong: cw, cost_halt: ch, ratio };
+	for (const [arm, armAggregate] of Object.entries(byArm)) {
+		const costWrong = armAggregate.wrong > 0
+			? armAggregate.tokens_total / armAggregate.wrong
+			: null;
+		const costHalt = armAggregate.halt > 0
+			? armAggregate.tokens_total / armAggregate.halt
+			: null;
+		const ratio = costWrong !== null && costHalt !== null && costHalt > 0
+			? costWrong / costHalt
+			: null;
+		costAnalysis[arm] = { cost_wrong: costWrong, cost_halt: costHalt, ratio };
 	}
 
-	const hunkOnly = byArm["hunk-only"];
-	const selected = byArm["selected"];
-	const fullBundle = byArm["full-bundle"];
+	const hunkOnly = byArm["hunk-only"] as ArmAggregate;
+	const selected = byArm["selected"] as ArmAggregate;
+	const fullBundle = byArm["full-bundle"] as ArmAggregate;
+	const compose = trivialCeiling["baseline-compose"] as ArmAggregate;
 	const EPSILON = 0.5;
-	let killConditionMet = false;
-	if (hunkOnly && selected && fullBundle) {
-		const h_w_halt_ratio = hunkOnly.halt > 0 ? hunkOnly.wrong / hunkOnly.halt : Infinity;
-		const inNoise =
-			Math.abs(selected.wrong - hunkOnly.wrong) <= 1 &&
-			Math.abs(fullBundle.wrong - hunkOnly.wrong) <= 1;
-		if (h_w_halt_ratio < 1 + EPSILON && inNoise) killConditionMet = true;
-	}
+	const bestModelWrongFraction = Math.min(
+		wrongFraction(hunkOnly),
+		wrongFraction(selected),
+		wrongFraction(fullBundle),
+	);
+	const composeWrongFraction = wrongFraction(compose);
+	const killConditionMet =
+		bestModelWrongFraction >= composeWrongFraction - EPSILON;
 
 	let verdict: "positive" | "null" | "inconclusive";
 	let verdictReason: string;
-	if (!hunkOnly || !selected || !fullBundle) {
-		verdict = "inconclusive";
-		verdictReason = "missing arm aggregate";
-	} else if (killConditionMet) {
+	if (killConditionMet) {
 		verdict = "null";
-		verdictReason = `wrong/halt < 1+${EPSILON} AND selected.full-bundle within noise of hunk-only: agent adapter retired.`;
-	} else if (selected.wrong < hunkOnly.wrong && fullBundle.wrong >= hunkOnly.wrong) {
-		verdict = "positive";
-		verdictReason = "selected evidence reduces unsupported wrong decisions; full bundle is mixed or worse; selection is the product mechanism. Proceed to M1a.";
+		verdictReason =
+			`best model wrong fraction ${bestModelWrongFraction.toFixed(3)} does not beat ` +
+			`compose baseline ${composeWrongFraction.toFixed(3)} by ${EPSILON.toFixed(3)}`;
 	} else if (selected.wrong < hunkOnly.wrong || fullBundle.wrong < hunkOnly.wrong) {
 		verdict = "positive";
 		verdictReason = `selected wrong=${selected.wrong}, full-bundle wrong=${fullBundle.wrong}, hunk-only wrong=${hunkOnly.wrong}; outside-arm evidence utility demonstrated.`;
@@ -219,33 +271,34 @@ const main = () => {
 		verdictReason = "neither arm reduced wrong count vs hunk-only baseline";
 	}
 
-	const aggregate_doc = {
+	const aggregateDoc = {
 		produced_at: new Date().toISOString(),
 		model: "Qwen3-Coder-30B-A3B-Instruct-UD-Q3_K_XL",
 		model_sha: "69cd7578d77dffc0b17e34bad9ef998d08ae0e20ccceef21bad4e7eb3d8c553b",
 		git_version: "merge-tree --write-tree --messages -z (per-call -c merge.conflictStyle=diff3)",
 		corpus_size: resolutions.size,
-		seed_subsample: 30,
-		repeats: 3,
+		seed_subsample: sampledKeys.size,
 		arms: byArm,
+		trivial_ceiling: trivialCeiling,
 		cost_analysis: costAnalysis,
 		kill_condition: {
 			epsilon: EPSILON,
 			met: killConditionMet,
-			selected_within_noise: hunkOnly && selected ? Math.abs(selected.wrong - hunkOnly.wrong) <= 1 : null,
-			full_bundle_within_noise: hunkOnly && fullBundle ? Math.abs(fullBundle.wrong - hunkOnly.wrong) <= 1 : null,
+			best_model_wrong_fraction: bestModelWrongFraction,
+			compose_wrong_fraction: composeWrongFraction,
 		},
 		verdict,
 		verdict_reason: verdictReason,
 		predicted_outcome: "selected reduces unsupported wrong decisions; full bundle mixed or worse; selection policy is the product mechanism",
 	};
 
-	writeFileSync("evidence/h0/aggregate.json", JSON.stringify(aggregate_doc, null, 2));
+	writeFileSync("evidence/h0/aggregate.json", JSON.stringify(aggregateDoc, null, 2));
 	console.log(`verdict: ${verdict} — ${verdictReason}`);
-	const stable = { ...aggregate_doc };
+	const stable = { ...aggregateDoc };
 	delete (stable as Record<string, unknown>).produced_at;
 	const stableHash = createHash("sha256").update(JSON.stringify(stable)).digest("hex");
 	console.log(`stable_hash (re-derive): ${stableHash}`);
 };
 
-main();
+const invokedPath = process.argv[1] === undefined ? "" : resolve(process.argv[1]);
+if (invokedPath === fileURLToPath(import.meta.url)) main();

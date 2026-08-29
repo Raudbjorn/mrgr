@@ -22,7 +22,9 @@
 // the preimage is null and a diagnostic is recorded but the triple is
 // still written.
 import { readFileSync, writeFileSync, existsSync } from "node:fs";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
+import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
 interface RawTriple {
 	triple_key: string;
@@ -56,10 +58,17 @@ interface OutTriple extends RawTriple {
 	dependency_graph_status: "derived" | "unavailable";
 }
 
-const REPO_PATHS: Record<string, string> = {
+const REPO_PATHS = {
 	"stedolan/jq": "/home/svnbjrn/rsrch/semantic-merge/local/jq",
 	"cli/cli": "/home/svnbjrn/rsrch/semantic-merge/local/cli-cli",
-};
+} as const;
+type RepositoryId = keyof typeof REPO_PATHS;
+
+const isRepositoryId = (value: string): value is RepositoryId =>
+	Object.hasOwn(REPO_PATHS, value);
+
+export const repositoryPathFor = (repositoryId: string): string | undefined =>
+	isRepositoryId(repositoryId) ? REPO_PATHS[repositoryId] : undefined;
 
 const TRIPLE_FILES: { src: string; dst: string }[] = [
 	{ src: "evidence/h0/triples-jq-diff3.jsonl", dst: "evidence/h0/triples-jq-diff3.jsonl" },
@@ -88,28 +97,114 @@ const listParents = (cwd: string, mergeSha: string): [string, string] | null => 
 	return [parts[0]!, parts[1]!];
 };
 
-const fetchBlob = (cwd: string, parent: string, path: string): { content: string | null; bytes: number | null; truncated: boolean; reason: string } => {
-	// git show <parent>:<path> returns raw bytes on stdout. Pipe through
-	// `git cat-file -s` for the original size (more reliable than
-	// Buffer.byteLength on the truncated slice).
-	const showOut = runGit(cwd, ["show", `${parent}:${path}`]);
-	if (showOut.startsWith("__error__")) {
-		return { content: null, bytes: null, truncated: false, reason: showOut };
+interface BlobResult {
+	content: string | null;
+	bytes: number | null;
+	truncated: boolean;
+	reason: string;
+}
+
+const readBlobPrefix = (
+	cwd: string,
+	objectId: string,
+	limit: number,
+	truncated: boolean,
+): Promise<{ ok: true; content: Buffer } | { ok: false; reason: string }> => {
+	const { promise, resolve: resolveResult } = Promise.withResolvers<
+		{ ok: true; content: Buffer } | { ok: false; reason: string }
+	>();
+	const child = spawn("git", ["cat-file", "blob", objectId], {
+		cwd,
+		stdio: ["ignore", "pipe", "pipe"],
+	});
+	const chunks: Buffer[] = [];
+	let bytes = 0;
+	let stderr = "";
+	let settled = false;
+
+	const finish = (
+		result: { ok: true; content: Buffer } | { ok: false; reason: string },
+	): void => {
+		if (settled) return;
+		settled = true;
+		resolveResult(result);
+	};
+
+	child.stderr.setEncoding("utf8");
+	child.stderr.on("data", (chunk: string) => {
+		if (stderr.length < 4096) stderr += chunk.slice(0, 4096 - stderr.length);
+	});
+	child.stdout.on("data", (chunk: Buffer) => {
+		const remaining = limit - bytes;
+		if (remaining > 0) {
+			const kept = chunk.subarray(0, remaining);
+			chunks.push(kept);
+			bytes += kept.length;
+		}
+		if (truncated && bytes === limit) {
+			finish({ ok: true, content: Buffer.concat(chunks, bytes) });
+			child.kill();
+		}
+	});
+	child.on("error", (error) => {
+		finish({ ok: false, reason: error.message });
+	});
+	child.on("close", (code) => {
+		if (settled) return;
+		if (code !== 0) {
+			finish({
+				ok: false,
+				reason: stderr.trim() || `git cat-file exited ${String(code)}`,
+			});
+			return;
+		}
+		finish({ ok: true, content: Buffer.concat(chunks, bytes) });
+	});
+	return promise;
+};
+
+export const fetchBlob = async (
+	cwd: string,
+	parent: string,
+	path: string,
+): Promise<BlobResult> => {
+	const objectSpec = `${parent}:${path}`;
+	const objectId = runGit(cwd, ["rev-parse", objectSpec]).trim();
+	if (objectId === "" || objectId.startsWith("__error__")) {
+		return { content: null, bytes: null, truncated: false, reason: objectId };
 	}
-	const sizeOut = runGit(cwd, ["cat-file", "-s", `${parent}:${path}`]).trim();
-	const bytes = Number(sizeOut);
-	const originalBytes = Number.isFinite(bytes) ? bytes : Buffer.byteLength(showOut, "utf8");
-	if (originalBytes <= CAP_BYTES) {
-		return { content: showOut, bytes: originalBytes, truncated: false, reason: "" };
+	const sizeOut = runGit(cwd, ["cat-file", "-s", objectId]).trim();
+	const originalBytes = Number(sizeOut);
+	if (!Number.isSafeInteger(originalBytes) || originalBytes < 0) {
+		return {
+			content: null,
+			bytes: null,
+			truncated: false,
+			reason: `invalid blob size: ${sizeOut}`,
+		};
 	}
-	// Truncate. Buffer.byteLength counts UTF-8 bytes; cap at CAP_BYTES bytes.
-	const buf = Buffer.from(showOut, "utf8");
-	const truncatedBuf = buf.subarray(0, CAP_BYTES);
+	const truncated = originalBytes > CAP_BYTES;
+	const prefix = await readBlobPrefix(
+		cwd,
+		objectId,
+		Math.min(originalBytes, CAP_BYTES),
+		truncated,
+	);
+	if (prefix.ok === false) {
+		return {
+			content: null,
+			bytes: originalBytes,
+			truncated: false,
+			reason: prefix.reason,
+		};
+	}
 	return {
-		content: truncatedBuf.toString("utf8"),
+		content: prefix.content.toString("utf8"),
 		bytes: originalBytes,
-		truncated: true,
-		reason: `truncated at ${CAP_BYTES} bytes (original ${originalBytes})`,
+		truncated,
+		reason: truncated
+			? `truncated at ${CAP_BYTES} bytes (original ${originalBytes})`
+			: "",
 	};
 };
 
@@ -134,20 +229,15 @@ const listDependencyGraph = (cwd: string, mergeSha: string, path: string, baseSh
 	return { entries: Array.from(entries).sort(), status: "derived" };
 };
 
-const regenOne = (src: string): OutTriple[] => {
+const regenOne = async (src: string): Promise<OutTriple[]> => {
 	const lines = readFileSync(src, "utf8").trim().split("\n");
 	const triples: RawTriple[] = lines.map(l => JSON.parse(l));
 	if (triples.length === 0) return [];
 
-	// Resolve repo cwd from the first triple's repository_id.
 	const repoId = typeof triples[0]!.repository_id === "string"
 		? triples[0]!.repository_id
 		: "";
-	const cwd = REPO_PATHS["stedolan/jq"] === repoId
-		? REPO_PATHS["stedolan/jq"]
-		: REPO_PATHS["cli/cli"] === repoId
-			? REPO_PATHS["cli/cli"]
-			: "";
+	const cwd = repositoryPathFor(repoId) ?? "";
 	if (cwd === "" || !existsSync(cwd)) {
 		throw new Error(`cwd not found for repo_id=${repoId} in ${src}`);
 	}
@@ -165,8 +255,8 @@ const regenOne = (src: string): OutTriple[] => {
 		const [oursParent, theirsParent] = parents;
 
 		const baseSha = t.base_reachability?.base_sha;
-		const oursBlob = fetchBlob(cwd, oursParent, t.path);
-		const theirsBlob = fetchBlob(cwd, theirsParent, t.path);
+		const oursBlob = await fetchBlob(cwd, oursParent, t.path);
+		const theirsBlob = await fetchBlob(cwd, theirsParent, t.path);
 
 		const depGraph = listDependencyGraph(cwd, t.merge_sha, t.path, t.base_reachability?.base_sha);
 
@@ -195,11 +285,11 @@ const regenOne = (src: string): OutTriple[] => {
 	return out;
 };
 
-const main = (): void => {
+export const main = async (): Promise<void> => {
 	const startMs = Date.now();
 	let total = 0;
 	for (const { src, dst } of TRIPLE_FILES) {
-		const out = regenOne(src);
+		const out = await regenOne(src);
 		writeFileSync(dst, out.map(t => JSON.stringify(t)).join("\n") + "\n");
 		total += out.length;
 	}
@@ -207,4 +297,10 @@ const main = (): void => {
 	console.log(`\nwrote ${total} triples in ${elapsed}s`);
 };
 
-main();
+const invokedPath = process.argv[1] === undefined ? "" : resolve(process.argv[1]);
+if (invokedPath === fileURLToPath(import.meta.url)) {
+	main().catch((error: unknown) => {
+		console.error(error instanceof Error ? error.message : String(error));
+		process.exitCode = 1;
+	});
+}

@@ -291,6 +291,12 @@ P2.x  Cleanup: rerun H0 discriminator ONLY after P0/P1 land and H0 redesign per
 Each step lists: target files, exact edits, exact verification, expected output.
 
 #### P0.1 — Create the evidence module
+> **SUPERSEDED:** this proposed evaluation-layer schema was not implemented.
+> The shipped mrgr-db/1 contract is `packages/core/src/m1a/evidence.ts`:
+> ordinals are positive and 1-based; bundles carry conflict hunks plus nullable
+> `preimage_ours` / `preimage_theirs`, original byte counts, truncation flags,
+> and an explicit dependency-graph status. The design below is historical only.
+
 
 **File:** `packages/core/src/evaluation/evidence.ts` (NEW, not in carried manifest).
 
@@ -344,6 +350,11 @@ pnpm --filter @mrgr/core typecheck
 Expected: typecheck passes; P1.1 lands test cases against this module in P1.
 
 #### P0.2 — Bump schema to v3 and thread bundle through the corpus
+> **SUPERSEDED:** mrgr-db/1 persists evidence through `EvidenceStore`; it does
+> not add bundles to `CorpusRecordV2`, bump the corpus schema to v3, or perform
+> the migration described below. This section is retained as rejected design
+> history, not executable implementation guidance.
+
 
 Files and exact edits:
 - `packages/core/src/evaluation/types.ts:1..170`:

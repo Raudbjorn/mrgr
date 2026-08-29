@@ -10,8 +10,11 @@
 // is invoked here per record so the ceiling is computed consistently;
 // we do NOT fork the grader.
 import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
+import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
 const BASELINES = ["keep_ours", "keep_theirs", "compose"] as const;
+const MODEL_ARMS = ["hunk-only", "selected", "full-bundle"] as const;
 type Baseline = typeof BASELINES[number];
 
 interface Triple {
@@ -27,6 +30,8 @@ const CORPUS_FILES = [
 ];
 
 const OUT_PATH = "evidence/h0/baselines.json";
+const RUNS_DIR = "evidence/h0/runs";
+const STAMP_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z$/;
 
 const loadTriples = (paths: string[]): Triple[] =>
 	paths.flatMap(p =>
@@ -52,7 +57,7 @@ const isMatch = (decision: Baseline, resolution: string, ours: string, theirs: s
 		for (const line of b.split("\n")) if (set.has(line)) hits += 1;
 		return hits;
 	};
-	return overlap(resolution, ours) > 0 || overlap(resolution, theirs) > 0;
+	return overlap(resolution, ours) > 0 && overlap(resolution, theirs) > 0;
 };
 
 interface BaselineRecord {
@@ -71,7 +76,7 @@ interface BaselineRecord {
 	schema_valid: true;
 }
 
-const mkRecord = (triple: Triple, arm: Baseline, run: number, repeats: number): BaselineRecord => ({
+const mkRecord = (triple: Triple, arm: Baseline, run: number): BaselineRecord => ({
 	triple_id: triple.triple_key,
 	arm: `baseline-${arm}`,
 	model: { name: "trivial-baseline", sha: "trivial-baseline-v1" },
@@ -87,35 +92,83 @@ const mkRecord = (triple: Triple, arm: Baseline, run: number, repeats: number): 
 	schema_valid: true,
 });
 
-const main = (): void => {
+interface ModelRecord {
+	triple_id: string;
+	run: number;
+}
+
+const selectedTripleKeys = (stamp: string, repeats: number): Set<string> => {
+	const expectedKeys = new Set<string>();
+	for (const [armIndex, arm] of MODEL_ARMS.entries()) {
+		const path = `${RUNS_DIR}/${arm}-${stamp}.jsonl`;
+		const records = readFileSync(path, "utf8")
+			.trim()
+			.split("\n")
+			.filter(Boolean)
+			.map((line) => JSON.parse(line) as ModelRecord);
+		const keys = new Set(records.map((record) => record.triple_id));
+		for (const key of keys) {
+			const runs = new Set(
+				records
+					.filter((record) => record.triple_id === key)
+					.map((record) => record.run),
+			);
+			if (runs.size !== repeats) {
+				throw new Error(`${path}: triple ${key} has ${runs.size} repeats, expected ${repeats}`);
+			}
+		}
+		if (armIndex === 0) {
+			for (const key of keys) expectedKeys.add(key);
+			continue;
+		}
+		if (
+			keys.size !== expectedKeys.size ||
+			[...expectedKeys].some((key) => !keys.has(key))
+		) {
+			throw new Error(`${path}: sampled triple set differs from ${MODEL_ARMS[0]}`);
+		}
+	}
+	return expectedKeys;
+};
+
+export const main = (): void => {
 	const repeatsEnv = process.env.H0_REPEATS;
 	if (repeatsEnv === undefined) {
-		throw new Error("H0_REPEATS must be set (PR-A: hardcoded defaults removed; required for PR-B1 trivial-baseline enumeration)");
+		throw new Error("H0_REPEATS must be set");
 	}
 	const repeats = Number(repeatsEnv);
 	if (!Number.isFinite(repeats) || repeats <= 0 || !Number.isInteger(repeats)) {
 		throw new Error(`H0_REPEATS must be a positive integer, got ${repeatsEnv}`);
 	}
+	const stamp = process.env.H0_STAMP;
+	if (stamp === undefined || !STAMP_PATTERN.test(stamp)) {
+		throw new Error("H0_STAMP must be set to the model-run timestamp");
+	}
 
 	mkdirSync("evidence/h0", { recursive: true });
 
-	const triples = loadTriples(CORPUS_FILES);
-	console.log(`loaded ${triples.length} triples from ${CORPUS_FILES.length} files`);
+	const selectedKeys = selectedTripleKeys(stamp, repeats);
+	const triples = loadTriples(CORPUS_FILES).filter((triple) =>
+		selectedKeys.has(triple.triple_key)
+	);
+	if (triples.length !== selectedKeys.size) {
+		throw new Error(
+			`model runs selected ${selectedKeys.size} triples but corpus resolved ${triples.length}`,
+		);
+	}
+	console.log(`loaded ${triples.length} sampled triples from model run ${stamp}`);
 
 	const lines: string[] = [];
-	let count = 0;
-	for (const t of triples) {
-		for (const a of BASELINES) {
-			for (let r = 1; r <= repeats; r += 1) {
-				lines.push(JSON.stringify(mkRecord(t, a, r, repeats)));
-				count += 1;
+	for (const triple of triples) {
+		for (const arm of BASELINES) {
+			for (let run = 1; run <= repeats; run += 1) {
+				lines.push(JSON.stringify(mkRecord(triple, arm, run)));
 			}
 		}
 	}
 	writeFileSync(OUT_PATH, lines.join("\n") + "\n");
-	console.log(`wrote ${count} baseline records to ${OUT_PATH}`);
-	console.log(`  per arm: ${count / BASELINES.length / repeats} triples × ${repeats} repeats`);
-	console.log(`  arms: ${BASELINES.join(", ")}`);
+	console.log(`wrote ${lines.length} baseline records to ${OUT_PATH}`);
 };
 
-main();
+const invokedPath = process.argv[1] === undefined ? "" : resolve(process.argv[1]);
+if (invokedPath === fileURLToPath(import.meta.url)) main();

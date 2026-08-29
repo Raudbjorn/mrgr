@@ -1,7 +1,13 @@
 # H0 rerun — run parameters
 
-This run executes the redesigned H0 evidence-utility discriminator after the
-PR-A/PR-B1/PR-B2/PR-C redesign chain landed at `b87a064` on `origin/main`.
+> **Historical run receipt:** the six generated 2026-08-29 JSONL files and
+> `baselines.json` are not committed here because their complete producer input
+> set is not present in this checkout. Use this file with the preserved
+> preflight/resume logs as provenance, not as a claim that the run can be
+> reproduced from the current tree.
+
+The recorded run executed the redesigned H0 evidence-utility discriminator
+after the PR-A/PR-B1/PR-B2/PR-C redesign chain landed at `b87a064`.
 
 ## Parameters
 
@@ -18,10 +24,10 @@ PR-A/PR-B1/PR-B2/PR-C redesign chain landed at `b87a064` on `origin/main`.
 
 ## Cost / wall-time
 
-`30 triples × 3 repeats × 3 model arms = 270 LLM calls`. Baseline arms
-(`baseline-keep_ours`, `baseline-keep_theirs`, `baseline-compose`) are
-pre-computed by `_baselines.ts` and copied from `baselines.json`; the runner
-does **not** call the LLM for those (see `_h0_runner.ts:33-38`).
+`30 triples × 3 repeats × 3 model arms = 270 LLM calls`. For a future rerun,
+set the same `H0_STAMP` and `H0_REPEATS` when invoking `_baselines.ts`; it
+derives the exact sampled triple set from the three stamped model-arm files.
+Then invoke `_aggregate.ts` with that `H0_STAMP`.
 
 Estimated wall-time: ~13 min plus startup (270 calls × ~3 s). The
 Qwen3-Coder-30B-A3B warmup observed at 2026-08-28 ~23:54 UTC took
@@ -29,8 +35,7 @@ Qwen3-Coder-30B-A3B warmup observed at 2026-08-28 ~23:54 UTC took
 
 ## Provenance
 
-- Code: `b87a0648c26bbed504a0ed64e9b7ca37b4b8e6d0` (`h0-redesign-merge`,
-  same as `origin/main`).
-- First-run artifacts (`runs/*-2026-08-27T10-27-45-544Z.jsonl`,
-  `aggregate.json`, `RETRACTED/*`) stay byte-stable per
-  `evidence/h0/RETRACTION.json`. The new run files are additive.
+- Code: `b87a0648c26bbed504a0ed64e9b7ca37b4b8e6d0` (`h0-redesign-merge`).
+- The committed preflight and resume logs record the host-local execution.
+  Generated run JSONLs, `baselines.json`, and `aggregate.json` are deliberately
+  excluded until their full producer input set can be committed together.
