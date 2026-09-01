@@ -17,7 +17,8 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 commitish="${1:-HEAD}"
 sha=$(git -C "$root" rev-parse "$commitish")
-out="$root/evidence/m0-closure.md"
+short=${sha:0:7}
+out="$root/evidence/m0-closure-$short.md"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
@@ -30,6 +31,7 @@ git -C "$work/clone" checkout -q "$sha"
 {
 	printf '# M0 closure evidence\n\n'
 	printf 'Produced by `scripts/capture-evidence.sh` from a clean clone.\n'
+	printf 'Supersedes `evidence/m0-closure.md`.\n'
 	printf 'This file describes commit `%s`, which is its own parent.\n\n' "$sha"
 	printf '| Field | Value |\n|---|---|\n'
 	printf '| Commit | `%s` |\n' "$sha"
@@ -45,7 +47,8 @@ git -C "$work/clone" checkout -q "$sha"
 cd "$work/clone"
 
 step "pnpm install --frozen-lockfile"
-pnpm install --frozen-lockfile 2>&1 | tail -8 >>"$out"
+pnpm install --frozen-lockfile 2>&1 | tail -8 | \
+	sed -E 's/Done in [^ ]+ using/Done using/' >>"$out"
 endstep
 
 step "pnpm -r typecheck"
@@ -54,13 +57,17 @@ printf 'exit=%s\n' "$?" >>"$out"
 endstep
 
 step "pnpm -r test"
-pnpm -r test 2>&1 | grep -E 'Test Files|Tests |FAIL|✓ tests' >>"$out"
+pnpm -r test 2>&1 | grep -E 'Test Files|Tests |FAIL|✓ tests' | \
+	sed -E 's/[[:space:]]+[0-9]+m?s$//' | sort >>"$out"
 endstep
 
 step "pnpm -r build"
 pnpm -r build 2>&1 | tail -4 >>"$out"
 printf 'dist entrypoint present: %s\n' \
 	"$([ -f packages/core/dist/index.js ] && echo yes || echo NO)" >>"$out"
+endstep
+step "package files and bins"
+node -e 'const p=require("./packages/core/package.json"); for (const f of p.files) console.log(`file ${f}`); for (const [n,f] of Object.entries(p.bin).sort()) console.log(`bin ${n} ${f}`)' >>"$out"
 endstep
 
 step "scripts/verify-carried.sh"
@@ -74,7 +81,7 @@ endstep
 step "packaged CLI smoke"
 node packages/core/bin/mrgr-wp0.mjs --help 2>&1 | head -3 >>"$out"
 printf -- '--- structured error path ---\n' >>"$out"
-node packages/core/bin/mrgr-wp0.mjs report /nonexistent.jsonl 2>>"$out" || \
+NODE_NO_WARNINGS=1 node packages/core/bin/mrgr-wp0.mjs report /nonexistent.jsonl 2>>"$out" || \
 	printf 'exit=%s (expected 1)\n' "$?" >>"$out"
 endstep
 
@@ -83,8 +90,11 @@ endstep
 	printf -- '- Nothing about resolution: no mechanism, oracle, ledger or adjudicator exists in this commit.\n'
 	printf -- '- Nothing about real-world recall or precision. The suite is fixture-scale; `git.test.ts`\n'
 	printf -- '  deliberately builds a fake `git` executable rather than exercising a real one.\n'
-	printf -- '- Nothing about publishability: the rights attestation in NOTICE is still unrecorded.\n'
+	printf -- '- Nothing about registry authorization or publication; this harness does not contact npm.\n'
 	printf -- '- Nothing about other platforms. One host, one Node, one Git, recorded above.\n'
 } >>"$out"
+canonical_sha=$(sha256sum "$out" | cut -d' ' -f1)
+printf '\n## Canonical artifact digest\n\n' >>"$out"
+printf 'SHA-256 of the bytes before this section: `%s`\n' "$canonical_sha" >>"$out"
 
 printf 'wrote %s\n' "$out"
