@@ -5,3 +5,5 @@ export * from "./source-tags.js";
 export * from "./statistics.js";
 export * from "./gates.js";
 export * from "./selection.js";
+export * from "./prompts.js";
+export * from "./runner.js";

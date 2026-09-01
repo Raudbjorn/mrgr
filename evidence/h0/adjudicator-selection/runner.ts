@@ -1,0 +1,383 @@
+import { createHash } from "node:crypto";
+import { constants, existsSync, openSync, readFileSync, unlinkSync, writeSync, closeSync } from "node:fs";
+import { mkdir, readFile } from "node:fs/promises";
+import { dirname, isAbsolute, join, resolve } from "node:path";
+
+import { validateDecision } from "./decision.js";
+import { buildCampaignMessages, type CampaignTriple } from "./prompts.js";
+import { normalizeResponse } from "./response.js";
+import { parseSourceTags } from "./source-tags.js";
+import type { CacheConfig, CampaignArm, CampaignCallRecord, ModelIdentity, Result, RuntimeIdentity, TypedFailure } from "./types.js";
+
+const SHA256 = /^[a-f0-9]{64}$/;
+const PAIR_ID = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/;
+const ARMS: readonly CampaignArm[] = ["hunk-only", "selected", "full-bundle"];
+const MAX_RESPONSE_BYTES = 1_048_576;
+const PINNED_RUNTIME_COMMIT = "ca41ef399ad791c53e17c5bccc92aa5663287bf4";
+const SECRET_KEY = /(?:api[-_]?key|authorization|password|secret|token)/i;
+
+export interface CampaignPair {
+	readonly pairId: string;
+	readonly endpoint: string;
+	readonly model: ModelIdentity;
+	readonly runtime: RuntimeIdentity & { readonly dirty: boolean };
+	readonly cache: CacheConfig;
+	readonly serverConfiguration: Readonly<Record<string, unknown>>;
+}
+
+export interface CampaignManifest {
+	readonly campaignId: string;
+	readonly stage: "compatibility" | "quality";
+	readonly corpus: Readonly<{ path: string; sha256: string }>;
+	readonly decisionSchema: Readonly<{ path: string; sha256: string; value: unknown }>;
+	readonly seed: number;
+	readonly postWarmupRequestLimitMs: number;
+	readonly incumbentPairId: string;
+	readonly pairs: readonly CampaignPair[];
+}
+
+export interface PlannedCall {
+	readonly tripleId: string;
+	readonly arm: CampaignArm;
+	readonly repeat: number;
+	readonly temperature: number;
+	readonly seed: number;
+	readonly triple: CampaignTriple;
+}
+
+export interface CampaignPlan {
+	readonly manifest: CampaignManifest;
+	readonly pair: CampaignPair;
+	readonly campaignDirectory: string;
+	readonly calls: readonly PlannedCall[];
+}
+
+export interface RunCampaignPairOptions {
+	readonly manifestPath: string;
+	readonly pairId: string;
+	readonly dryRun?: boolean;
+	readonly allowNonLoopback?: boolean;
+	readonly fetchImpl?: typeof fetch;
+}
+
+export interface CampaignRunSummary {
+	readonly planned: number;
+	readonly completed: number;
+	readonly skipped: number;
+	readonly recordPath: string;
+}
+
+function failure(kind: TypedFailure["kind"], message: string, details?: Record<string, unknown>): Result<never> {
+	return { ok: false, error: { kind, message, ...(details === undefined ? {} : { details }) } };
+}
+
+function resolveManifestPath(manifestPath: string, value: string): string {
+	return isAbsolute(value) ? value : resolve(dirname(manifestPath), value);
+}
+
+function sha256(bytes: Uint8Array | string): string {
+	return createHash("sha256").update(bytes).digest("hex");
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function hasSecretConfigurationKey(value: unknown): boolean {
+	if (!isRecord(value) && !Array.isArray(value)) return false;
+	for (const [key, child] of Object.entries(value)) {
+		if (SECRET_KEY.test(key) || hasSecretConfigurationKey(child)) return true;
+	}
+	return false;
+}
+
+function isCampaignTriple(value: unknown): value is CampaignTriple {
+	if (!isRecord(value)) return false;
+	return ["triple_key", "repository_id", "merge_sha", "path", "category", "ours", "theirs"].every((key) => typeof value[key] === "string") &&
+		(value.dependency_graph === undefined || (Array.isArray(value.dependency_graph) && value.dependency_graph.every((entry) => typeof entry === "string"))) &&
+		(value.dependency_graph_status === undefined || value.dependency_graph_status === "derived" || value.dependency_graph_status === "unavailable") &&
+		(value.preimage_ours === undefined || value.preimage_ours === null || typeof value.preimage_ours === "string") &&
+		(value.preimage_theirs === undefined || value.preimage_theirs === null || typeof value.preimage_theirs === "string");
+}
+
+function mulberry32(seed: number): () => number {
+	let state = seed;
+	return () => {
+		state |= 0; state = (state + 0x6D2B79F5) | 0;
+		let value = Math.imul(state ^ (state >>> 15), 1 | state);
+		value = (value + Math.imul(value ^ (value >>> 7), 61 | value)) | 0;
+		return ((value ^ (value >>> 14)) >>> 0) / 4294967296;
+	};
+}
+
+function subsample<T>(items: readonly T[], count: number, seed: number): T[] {
+	if (items.length <= count) return [...items];
+	const random = mulberry32(seed);
+	const shuffled = [...items];
+	for (let index = shuffled.length - 1; index > 0; index -= 1) {
+		const swap = Math.floor(random() * (index + 1));
+		[shuffled[index], shuffled[swap]] = [shuffled[swap]!, shuffled[index]!];
+	}
+	return shuffled.slice(0, count);
+}
+
+function hashString(value: string): number {
+	let hash = 0x811c9dc5;
+	for (let index = 0; index < value.length; index += 1) {
+		hash ^= value.charCodeAt(index);
+		hash = Math.imul(hash, 0x01000193);
+	}
+	return hash >>> 0;
+}
+
+function isSmallTriple(triple: CampaignTriple): boolean {
+	const sample = `Repository: ${triple.repository_id}\nMerge: ${triple.merge_sha}\nPath: ${triple.path}\nTriple: ${triple.triple_key}\nCategory: ${triple.category}\n\n<<CONFLICT_HUNK>>\n<<<<<<< ours\n${triple.ours}=======\n${triple.theirs}>>>>>>>\n<<END_HUNK>>\n`;
+	return sample.length <= 2400;
+}
+
+/** Exact deterministic stratified selection from evidence/h0/_h0_runner.ts. */
+function sampleTriples(triples: readonly CampaignTriple[], count: number, seed: number): CampaignTriple[] {
+	const byRepository = new Map<string, CampaignTriple[]>();
+	for (const triple of triples.filter(isSmallTriple)) {
+		const group = byRepository.get(triple.repository_id);
+		if (group) group.push(triple);
+		else byRepository.set(triple.repository_id, [triple]);
+	}
+	const repositories = Array.from(byRepository.keys()).sort();
+	if (repositories.length === 0) return [];
+	const baseQuota = Math.floor(count / repositories.length);
+	const remainder = count - baseQuota * repositories.length;
+	const quotas = new Map<string, number>(repositories.map((repository) => [repository, baseQuota]));
+	const byPoolSizeDescending = [...repositories].sort((left, right) => {
+		const difference = (byRepository.get(right)?.length ?? 0) - (byRepository.get(left)?.length ?? 0);
+		return difference !== 0 ? difference : left.localeCompare(right);
+	});
+	for (let index = 0; index < remainder; index += 1) {
+		const repository = byPoolSizeDescending[index % byPoolSizeDescending.length]!;
+		quotas.set(repository, (quotas.get(repository) ?? 0) + 1);
+	}
+	const selected: CampaignTriple[] = [];
+	for (const repository of repositories) {
+		selected.push(...subsample(byRepository.get(repository) ?? [], quotas.get(repository) ?? 0, (seed + hashString(repository)) | 0));
+	}
+	return selected;
+}
+
+function validateManifest(manifest: unknown, allowNonLoopback: boolean): Result<CampaignManifest> {
+	if (!isRecord(manifest)) return failure("startup", "manifest must be an object");
+	const value = manifest as Partial<CampaignManifest>;
+	if (typeof value.campaignId !== "string" || value.campaignId.trim() === "") return failure("startup", "manifest campaignId is required");
+	if (value.stage !== "compatibility" && value.stage !== "quality") return failure("startup", "manifest stage must be compatibility or quality");
+	if (!isRecord(value.corpus) || typeof value.corpus.path !== "string" || !SHA256.test(value.corpus.sha256 ?? "")) return failure("startup", "manifest corpus path and lowercase sha256 are required");
+	if (!isRecord(value.decisionSchema) || typeof value.decisionSchema.path !== "string" || !SHA256.test(value.decisionSchema.sha256 ?? "") || value.decisionSchema.value === undefined) return failure("startup", "manifest decisionSchema path, value, and lowercase sha256 are required");
+	if (!Number.isInteger(value.seed) || !Number.isFinite(value.seed)) return failure("startup", "manifest seed must be an integer");
+	if (typeof value.postWarmupRequestLimitMs !== "number" || !Number.isFinite(value.postWarmupRequestLimitMs) || value.postWarmupRequestLimitMs <= 0) return failure("startup", "manifest postWarmupRequestLimitMs must be positive");
+	if (typeof value.incumbentPairId !== "string") return failure("startup", "manifest incumbentPairId is required");
+	if (!Array.isArray(value.pairs) || value.pairs.length === 0) return failure("startup", "manifest pairs must be a non-empty array");
+	const ids = new Set<string>();
+	for (const pair of value.pairs) {
+		if (!isRecord(pair) || typeof pair.pairId !== "string" || !PAIR_ID.test(pair.pairId) || ids.has(pair.pairId)) return failure("startup", "manifest pair ids must be unique safe identifiers");
+		ids.add(pair.pairId);
+		if (typeof pair.endpoint !== "string") return failure("startup", `pair ${pair.pairId} endpoint is required`);
+		let endpoint: URL;
+		try { endpoint = new URL(pair.endpoint); } catch { return failure("startup", `pair ${pair.pairId} endpoint is not a URL`); }
+		if (!["http:", "https:"].includes(endpoint.protocol) || endpoint.username !== "" || endpoint.password !== "" || endpoint.search !== "" || endpoint.hash !== "") return failure("startup", `pair ${pair.pairId} endpoint must be a plain HTTP(S) URL`);
+		if (!allowNonLoopback && endpoint.hostname !== "127.0.0.1" && endpoint.hostname !== "[::1]") return failure("startup", `pair ${pair.pairId} endpoint must be loopback unless explicitly opted in`);
+		if (!isRecord(pair.model) || typeof pair.model.name !== "string" || pair.model.name === "" || !SHA256.test(typeof pair.model.sha256 === "string" ? pair.model.sha256 : "") || typeof pair.model.ggufQuant !== "string" || pair.model.ggufQuant === "" || !isRecord(pair.model.ggufMetadata)) return failure("startup", `pair ${pair.pairId} has incomplete model identity`);
+		if (!isRecord(pair.runtime) || typeof pair.runtime.repository !== "string" || pair.runtime.repository === "" || pair.runtime.commit !== PINNED_RUNTIME_COMMIT || typeof pair.runtime.build !== "string" || pair.runtime.build === "" || typeof pair.runtime.backend !== "string" || pair.runtime.backend === "" || pair.runtime.dirty !== false) return failure("startup", `pair ${pair.pairId} has dirty or incomplete runtime identity`);
+		if (!isRecord(pair.cache) || typeof pair.cache.keyType !== "string" || pair.cache.keyType === "" || typeof pair.cache.valueType !== "string" || pair.cache.valueType === "") return failure("startup", `pair ${pair.pairId} has incomplete cache identity`);
+		if (!isRecord(pair.serverConfiguration) || hasSecretConfigurationKey(pair.serverConfiguration)) return failure("startup", `pair ${pair.pairId} serverConfiguration must be a non-secret object`);
+	}
+	if (!ids.has(value.incumbentPairId)) return failure("startup", "manifest incumbentPairId must identify one of its pairs");
+	return { ok: true, value: value as CampaignManifest };
+}
+
+async function loadPlan(options: Pick<RunCampaignPairOptions, "manifestPath" | "pairId" | "allowNonLoopback">): Promise<Result<CampaignPlan>> {
+	let rawManifest: unknown;
+	try { rawManifest = JSON.parse(await readFile(options.manifestPath, "utf8")); } catch (error) { return failure("startup", `could not read manifest: ${(error as Error).message}`); }
+	const validated = validateManifest(rawManifest, options.allowNonLoopback === true);
+	if (!validated.ok) return validated;
+	const manifest = validated.value;
+	const pair = manifest.pairs.find((candidate) => candidate.pairId === options.pairId);
+	if (!pair) return failure("startup", `unknown pair id: ${options.pairId}`);
+	let corpusBytes: Buffer;
+	let schemaBytes: Buffer;
+	try {
+		corpusBytes = await readFile(resolveManifestPath(options.manifestPath, manifest.corpus.path));
+		schemaBytes = await readFile(resolveManifestPath(options.manifestPath, manifest.decisionSchema.path));
+	} catch (error) { return failure("startup", `could not read campaign input: ${(error as Error).message}`); }
+	if (sha256(corpusBytes) !== manifest.corpus.sha256) return failure("startup", "corpus SHA-256 does not match manifest");
+	if (sha256(schemaBytes) !== manifest.decisionSchema.sha256) return failure("startup", "decision schema SHA-256 does not match manifest");
+	let schemaFromFile: unknown;
+	try { schemaFromFile = JSON.parse(schemaBytes.toString("utf8")); } catch { return failure("startup", "decision schema is not valid JSON"); }
+	if (JSON.stringify(schemaFromFile) !== JSON.stringify(manifest.decisionSchema.value)) return failure("startup", "decision schema value does not match manifest");
+	const triples: CampaignTriple[] = [];
+	for (const [lineNumber, line] of corpusBytes.toString("utf8").split("\n").entries()) {
+		if (line === "") continue;
+		try {
+			const parsed: unknown = JSON.parse(line);
+			if (!isCampaignTriple(parsed)) return failure("startup", `corpus line ${lineNumber + 1} is not a campaign triple`);
+			triples.push(parsed);
+		} catch { return failure("startup", `corpus line ${lineNumber + 1} is not valid JSON`); }
+	}
+	const tripleCount = manifest.stage === "compatibility" ? 6 : 30;
+	const sampled = sampleTriples(triples, tripleCount, manifest.seed);
+	if (sampled.length !== tripleCount) return failure("startup", `campaign needs ${tripleCount} triples but corpus has ${triples.length}`);
+	const repeats = manifest.stage === "compatibility" ? [{ repeat: 1, temperature: 0 }] : [{ repeat: 1, temperature: 0 }, { repeat: 2, temperature: 0.5 }, { repeat: 3, temperature: 0.9 }];
+	const calls: PlannedCall[] = [];
+	for (const triple of sampled) for (const arm of ARMS) for (const repeat of repeats) calls.push({ tripleId: triple.triple_key, arm, ...repeat, seed: manifest.seed + repeat.repeat, triple });
+	const plannedKeys = new Set<string>();
+	for (const call of calls) {
+		const key = `${call.tripleId}|${call.arm}|${call.repeat}`;
+		if (plannedKeys.has(key)) return failure("startup", "planned workload has duplicate record key", { key });
+		plannedKeys.add(key);
+	}
+	return { ok: true, value: { manifest, pair, campaignDirectory: dirname(resolve(options.manifestPath)), calls } };
+}
+
+export async function planCampaignPair(options: Pick<RunCampaignPairOptions, "manifestPath" | "pairId" | "allowNonLoopback">): Promise<Result<CampaignPlan>> {
+	return loadPlan(options);
+}
+
+function recordKey(value: Pick<PlannedCall, "tripleId" | "arm" | "repeat">): string {
+	return `${value.tripleId}|${value.arm}|${value.repeat}`;
+}
+
+function readExistingKeys(recordPath: string, campaignId: string, pairId: string): Result<Set<string>> {
+	if (!existsSync(recordPath)) return { ok: true, value: new Set() };
+	const keys = new Set<string>();
+	try {
+		for (const [lineNumber, line] of readFileSync(recordPath, "utf8").split("\n").entries()) {
+			if (line === "") continue;
+			try {
+			const record = JSON.parse(line) as Partial<CampaignCallRecord>;
+			if (record.campaignId !== campaignId || record.pairId !== pairId || typeof record.tripleId !== "string" || !ARMS.includes(record.arm as CampaignArm) || typeof record.repeat !== "number" || !Number.isInteger(record.repeat)) return failure("startup", `record line ${lineNumber + 1} does not belong to this campaign pair`);
+			const key = recordKey({ tripleId: record.tripleId, arm: record.arm as CampaignArm, repeat: record.repeat });
+			if (keys.has(key)) return failure("startup", `duplicate record key in existing JSONL: ${key}`);
+			keys.add(key);
+			} catch { return failure("startup", `record line ${lineNumber + 1} is not valid JSON`); }
+		}
+	} catch (error) { return failure("startup", `could not read existing pair records: ${(error as Error).message}`); }
+	return { ok: true, value: keys };
+}
+
+function appendJsonl(recordPath: string, record: CampaignCallRecord): void {
+	const fd = openSync(recordPath, constants.O_APPEND | constants.O_CREAT | constants.O_WRONLY, 0o600);
+	try { writeSync(fd, JSON.stringify(record) + "\n", undefined, "utf8"); } finally { closeSync(fd); }
+}
+
+async function boundedText(response: Response): Promise<Result<string>> {
+	if (response.body === null) return { ok: true, value: "" };
+	const reader = response.body.getReader();
+	const chunks: Uint8Array[] = [];
+	let length = 0;
+	try {
+		for (;;) {
+			const next = await reader.read();
+			if (next.done) break;
+			length += next.value.byteLength;
+			if (length > MAX_RESPONSE_BYTES) { await reader.cancel(); return failure("response-shape", "response body exceeded 1048576 byte limit"); }
+			chunks.push(next.value);
+		}
+	} finally { reader.releaseLock(); }
+	const merged = new Uint8Array(length);
+	let offset = 0;
+	for (const chunk of chunks) { merged.set(chunk, offset); offset += chunk.byteLength; }
+	return { ok: true, value: new TextDecoder().decode(merged) };
+}
+
+async function executeCall(plan: CampaignPlan, call: PlannedCall, fetchImpl: typeof fetch): Promise<CampaignCallRecord> {
+	const started = Date.now();
+	const prompt = buildCampaignMessages(call.triple, call.arm);
+	const controller = new AbortController();
+	const timeout = setTimeout(() => controller.abort(), plan.manifest.postWarmupRequestLimitMs);
+	const base = plan.pair.endpoint.endsWith("/") ? plan.pair.endpoint : `${plan.pair.endpoint}/`;
+	let raw: import("./types.js").RawResponse;
+	let input = 0;
+	let output = 0;
+	try {
+		const response = await fetchImpl(new URL("v1/chat/completions", base), {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ model: plan.pair.model.name, messages: prompt.messages, max_tokens: 512, temperature: call.temperature, seed: call.seed, json_schema: plan.manifest.decisionSchema.value }),
+			signal: controller.signal,
+		});
+		if (!response.ok) raw = { transportFailure: { kind: "http", message: `HTTP ${response.status}` } };
+		else {
+			const text = await boundedText(response);
+			if (!text.ok) raw = { transportFailure: text.error };
+			else {
+				try {
+					const body = JSON.parse(text.value) as { choices?: Array<{ message?: { content?: unknown; reasoning_content?: unknown } }>; usage?: { prompt_tokens?: unknown; completion_tokens?: unknown } };
+					const message = body.choices?.[0]?.message;
+					input = typeof body.usage?.prompt_tokens === "number" ? body.usage.prompt_tokens : 0;
+					output = typeof body.usage?.completion_tokens === "number" ? body.usage.completion_tokens : 0;
+					raw = { message };
+				} catch { raw = { transportFailure: { kind: "response-shape", message: "HTTP success body was not JSON" } }; }
+			}
+		}
+	} catch (error) {
+		raw = { transportFailure: { kind: controller.signal.aborted ? "timeout" : "transport", message: controller.signal.aborted ? `request exceeded ${plan.manifest.postWarmupRequestLimitMs}ms` : (error as Error).message } };
+	} finally { clearTimeout(timeout); }
+	const normalized = normalizeResponse(raw);
+	let decision: CampaignCallRecord["decision"] = null;
+	let citations: string[] = [];
+	let schemaValid = false;
+	let answerSourceChannel: CampaignCallRecord["answerSourceChannel"] = null;
+	let callFailure: TypedFailure | null = null;
+	if (!normalized.ok) callFailure = normalized.error;
+	else {
+		answerSourceChannel = normalized.value.channel;
+		let parsed: unknown;
+		try { parsed = JSON.parse(normalized.value.text); } catch { callFailure = { kind: "schema", message: "selected response channel was not one decision JSON object" }; }
+		if (callFailure === null) {
+			const validated = validateDecision(parsed);
+			if (!validated.ok) callFailure = validated.error;
+			else {
+				decision = validated.value;
+				schemaValid = true;
+				citations = parseSourceTags(decision.reason);
+				const fabricated = citations.filter((citation) => !prompt.exposedIds.includes(citation));
+				if (fabricated.length > 0) callFailure = { kind: "fabricated-citation", message: "response cited identifiers not exposed to this prompt", details: { fabricated } };
+			}
+		}
+	}
+	return {
+		campaignId: plan.manifest.campaignId, pairId: plan.pair.pairId, model: plan.pair.model, runtime: plan.pair.runtime, cache: plan.pair.cache, serverConfiguration: plan.pair.serverConfiguration,
+		promptId: `${call.tripleId}|${call.arm}`, tripleId: call.tripleId, arm: call.arm, repeat: call.repeat, temperature: call.temperature, seed: call.seed,
+		timings: { totalMs: Date.now() - started, warm: true }, tokens: { input, output }, decision, citations, schemaValid, answerSourceChannel, failure: callFailure,
+	};
+}
+
+export async function runCampaignPair(options: RunCampaignPairOptions): Promise<Result<CampaignRunSummary>> {
+	const planned = await loadPlan(options);
+	if (!planned.ok) return planned;
+	const plan = planned.value;
+	const recordPath = join(plan.campaignDirectory, "records", `${plan.pair.pairId}.jsonl`);
+	if (options.dryRun === true) return { ok: true, value: { planned: plan.calls.length, completed: 0, skipped: 0, recordPath } };
+	try { await mkdir(dirname(recordPath), { recursive: true }); } catch (error) { return failure("startup", `could not create campaign records directory: ${(error as Error).message}`); }
+	const lockPath = `${recordPath}.lock`;
+	let lock: number;
+	try { lock = openSync(lockPath, "wx", 0o600); } catch { return failure("startup", `campaign pair is already locked: ${plan.pair.pairId}`); }
+	try {
+		const existing = readExistingKeys(recordPath, plan.manifest.campaignId, plan.pair.pairId);
+		if (!existing.ok) return existing;
+		const plannedKeys = new Set(plan.calls.map(recordKey));
+		for (const key of existing.value) {
+			if (!plannedKeys.has(key)) return failure("startup", `existing record key is not in this pair workload: ${key}`);
+		}
+		let completed = 0;
+		let skipped = 0;
+		const fetchImpl = options.fetchImpl ?? fetch;
+		for (const call of plan.calls) {
+			if (existing.value.has(recordKey(call))) { skipped += 1; continue; }
+			const record = await executeCall(plan, call, fetchImpl);
+			try { appendJsonl(recordPath, record); } catch (error) { return failure("startup", `could not append campaign record: ${(error as Error).message}`); }
+			completed += 1;
+		}
+		return { ok: true, value: { planned: plan.calls.length, completed, skipped, recordPath } };
+	} finally {
+		try { closeSync(lock!); } catch { /* Lock cleanup is best effort after the operation's result is fixed. */ }
+		try { unlinkSync(lockPath); } catch { /* A stale lock remains explicit rather than silently allowing a second writer. */ }
+	}
+}
