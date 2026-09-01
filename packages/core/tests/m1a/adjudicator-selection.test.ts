@@ -152,6 +152,17 @@ describe("selection statistics", () => {
 		expect(holmAdjust([{ id: "bad-p", pValue: 1.01 }])).toMatchObject({ ok: false, error: { kind: "statistics" } });
 		expect(summarizePercentiles([Number.NaN])).toMatchObject({ ok: false, error: { kind: "statistics" } });
 	});
+
+	it("rejects null Holm entries and sparse statistical arrays as typed failures", () => {
+		const sparseMcNemar = new Array<boolean>(1);
+		const sparseLatency = new Array<number>(1);
+		expect(holmAdjust([null] as unknown as { id: string; pValue: number | null }[])).toMatchObject({
+			ok: false,
+			error: { kind: "statistics" },
+		});
+		expect(pairedExactMcNemar(sparseMcNemar, [true])).toMatchObject({ ok: false, error: { kind: "statistics" } });
+		expect(summarizePercentiles(sparseLatency)).toMatchObject({ ok: false, error: { kind: "statistics" } });
+	});
 });
 
 const passingGates = {
@@ -185,6 +196,24 @@ function candidate(
 }
 
 describe("winner selection", () => {
+	it("returns a typed failure for sparse challenger input", () => {
+		const sparseChallengers = new Array<SelectionCandidate>(1);
+		expect(selectWinner({ incumbent: candidate("incumbent"), challengers: sparseChallengers })).toMatchObject({
+			ok: false,
+			error: { kind: "statistics" },
+		});
+	});
+
+	it("rejects a malformed hard-gate record before selection", () => {
+		const result = selectWinner({
+			incumbent: candidate("incumbent"),
+			challengers: [candidate("missing-limit", {
+				hardGates: { passed: true, failures: [] } as unknown as ReturnType<typeof evaluateHardGates>,
+			})],
+		});
+		expect(result).toMatchObject({ ok: false, error: { kind: "statistics" } });
+	});
+
 	it("blocks replacement for an arm regression", () => {
 		const result = selectWinner({
 			incumbent: candidate("incumbent"),

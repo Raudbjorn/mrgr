@@ -1,4 +1,4 @@
-import type { CampaignArm, Result, TypedFailure } from "./types.js";
+import { CAMPAIGN_ARMS, type CampaignArm, type Result, type TypedFailure } from "./types.js";
 import { holmAdjust, isValidPValue, type HolmAdjustedPValue } from "./statistics.js";
 import type { HardGateEvaluation } from "./gates.js";
 
@@ -56,6 +56,37 @@ function statisticsFailure(message: string): Result<never, TypedFailure> {
 	return { ok: false, error: { kind: "statistics", message } };
 }
 
+function isDenseArray(value: unknown): value is unknown[] {
+	if (!Array.isArray(value)) return false;
+	for (let index = 0; index < value.length; index += 1) {
+		if (!(index in value)) return false;
+	}
+	return true;
+}
+
+function isObject(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isNonNegativeFiniteNumber(value: unknown): value is number {
+	return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
+function isDirectionalComparison(value: unknown): value is DirectionalComparison {
+	return isObject(value) && isNonNegativeFiniteNumber(value.challengerOnly) &&
+		isNonNegativeFiniteNumber(value.incumbentOnly) && isValidPValue(value.pValue);
+}
+
+function isSelectionCandidate(value: unknown): value is SelectionCandidate {
+	if (!isObject(value) || typeof value.pairId !== "string" ||
+		![value.correct, value.wrong, value.halt, value.warmP95LatencyMs].every(isNonNegativeFiniteNumber) ||
+		!isDirectionalComparison(value.overall) || !isDenseArray(value.arms) || !isObject(value.hardGates) ||
+		typeof value.hardGates.passed !== "boolean" || !isDenseArray(value.hardGates.failures) ||
+		!value.hardGates.failures.every((failure) => typeof failure === "string") ||
+		!isNonNegativeFiniteNumber(value.hardGates.requestLimitMs)) return false;
+	return value.arms.every((arm) => isObject(arm) && CAMPAIGN_ARMS.includes(arm.arm as CampaignArm) && isDirectionalComparison(arm));
+}
+
 /**
  * Chooses only a statistically superior challenger. Holm applies to the
  * family of overall incumbent comparisons; arm tests are directional guards.
@@ -65,6 +96,11 @@ export function selectWinner(input: {
 	readonly challengers: readonly SelectionCandidate[];
 	readonly alpha?: number;
 }): Result<SelectionResult, TypedFailure> {
+	const rawInput: unknown = input;
+	if (!isObject(rawInput) || !isSelectionCandidate(rawInput.incumbent) || !isDenseArray(rawInput.challengers) ||
+		!rawInput.challengers.every(isSelectionCandidate)) {
+		return statisticsFailure("selection input must contain a valid incumbent and dense challenger array");
+	}
 	const alpha = input.alpha ?? 0.05;
 	if (!Number.isFinite(alpha) || alpha <= 0 || alpha > 1) {
 		return statisticsFailure("selection alpha must be a finite number in (0, 1]");

@@ -36,6 +36,18 @@ function statisticsFailure(message: string): Result<never, TypedFailure> {
 	return { ok: false, error: { kind: "statistics", message } };
 }
 
+function isDenseArray(value: unknown): value is unknown[] {
+	if (!Array.isArray(value)) return false;
+	for (let index = 0; index < value.length; index += 1) {
+		if (!(index in value)) return false;
+	}
+	return true;
+}
+
+function isObject(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
 export function isValidPValue(value: unknown): value is number | null {
 	return value === null || (typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1);
 }
@@ -59,7 +71,7 @@ export function pairedExactMcNemar(
 	incumbentCorrect: readonly boolean[],
 	challengerCorrect: readonly boolean[],
 ): Result<McNemarResult, TypedFailure> {
-	if (!Array.isArray(incumbentCorrect) || !Array.isArray(challengerCorrect) ||
+	if (!isDenseArray(incumbentCorrect) || !isDenseArray(challengerCorrect) ||
 		incumbentCorrect.some((value) => typeof value !== "boolean") ||
 		challengerCorrect.some((value) => typeof value !== "boolean")) {
 		return statisticsFailure("paired McNemar vectors must contain only booleans");
@@ -94,8 +106,12 @@ export function pairedExactMcNemar(
 
 /** Holm-Bonferroni correction; null means the paired test had no discordance. */
 export function holmAdjust(values: readonly HolmInput[]): Result<HolmAdjustedPValue[], TypedFailure> {
-	for (const value of values) {
-		if (!isValidPValue(value.pValue)) return statisticsFailure(`p-value for ${value.id} must be null or a finite number in [0, 1]`);
+	if (!isDenseArray(values)) return statisticsFailure("Holm inputs must be a dense array");
+	for (let index = 0; index < values.length; index += 1) {
+		const value = values[index];
+		if (!isObject(value) || typeof value.id !== "string" || !isValidPValue(value.pValue)) {
+			return statisticsFailure(`Holm input at index ${index} must contain a string id and a null or finite p-value in [0, 1]`);
+		}
 	}
 	const sortable = values
 		.map((value, index) => ({ ...value, index }))
@@ -129,7 +145,7 @@ function nearestRank(sorted: readonly number[], percentile: number): number | nu
 
 /** Stable nearest-rank p50/p95 summaries for measured warm latencies. */
 export function summarizePercentiles(samples: readonly number[]): Result<PercentileSummary, TypedFailure> {
-	if (samples.some((sample) => !Number.isFinite(sample) || sample < 0)) {
+	if (!isDenseArray(samples) || samples.some((sample) => !Number.isFinite(sample) || sample < 0)) {
 		return statisticsFailure("latency samples must be finite non-negative numbers");
 	}
 	const sorted = [...samples].sort((left, right) => left - right);
