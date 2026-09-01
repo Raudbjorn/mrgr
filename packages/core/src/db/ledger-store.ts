@@ -31,7 +31,7 @@ export interface LedgerRecord extends LedgerInput {
 }
 
 /**
- * Append-only ledger over mrgr-db/1's `ledger` table.
+ * Append-only ledger over mrgr-db/2's `ledger` table.
  *
  * The id is the sha256 of the input's canonical JSON — never a counter, never
  * caller-supplied — so two writers proposing the same logical record always

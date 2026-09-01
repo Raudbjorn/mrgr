@@ -1,7 +1,7 @@
 /**
  * llama.cpp run-store adapter.
  *
- * Wraps the carried `run` / `run_result` schema (mrgr-db/1) for llama.cpp
+ * Wraps the carried `run` / `run_result` schema (mrgr-db/2) for llama.cpp
  * benchmark and probe runs. The carried schema's `decision` enum is fixed
  * at four values (`keep_ours|keep_theirs|compose|halt`); the harness
  * decision the adapter wants to record is one of five

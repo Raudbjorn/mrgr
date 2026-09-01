@@ -13,7 +13,7 @@ import type { ToolError } from "../evaluation/result.js";
 const SQLITE_CONSTRAINT_PRIMARYKEY = 1555;
 
 /**
- * Corpus persistence over mrgr-db/1.
+ * Corpus persistence over mrgr-db/2.
  *
  * The baseline table has no replay_command column. baselineId (carried
  * git.ts) hashes exactly schemaVersion, gitVersion, environmentPolicy,

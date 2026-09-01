@@ -14,7 +14,7 @@ export interface CliIo {
 	stderr: (text: string) => void;
 }
 
-const HELP = `mrgr-db — workspace SQLite persistence for mrgr-db/1
+const HELP = `mrgr-db — workspace SQLite persistence for mrgr-db/2
 
 Usage:
   mrgr-db init   --db PATH
@@ -26,7 +26,7 @@ Usage:
   mrgr-db --help
 
 init    Create PATH if it does not exist, or accept it unchanged if it
-        already matches the mrgr-db/1 schema. Never migrates.
+        already matches the mrgr-db/2 schema. Never migrates.
 import  Load a legacy JSONL corpus or evidence sidecar into PATH via
         CorpusStore/EvidenceStore. A record identical to one already stored
         is skipped, not duplicated.
@@ -43,7 +43,7 @@ llama-cpp reindex  Re-push mrgr/.do-not-commit/persistence/*.md into the
 `;
 
 /**
- * Every table mrgr-db/1 defines, in the order exportDb reports them. Kept
+ * Every table mrgr-db/2 defines, in the order exportDb reports them. Kept
  * local rather than re-exported from export.ts: this list only needs to
  * name every table for a row-count sweep, not the per-table ORDER BY that
  * makes an export byte-deterministic.

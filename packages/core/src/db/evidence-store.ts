@@ -25,7 +25,7 @@ function keyDetails(record: EvidenceKeyFields): DbToolError["details"] {
 }
 
 /**
- * Evidence persistence over mrgr-db/1.
+ * Evidence persistence over mrgr-db/2.
  *
  * `evidence_bundle`'s foreign key stops at `conflict_path`, not
  * `conflict_region`: a path-level failure (`PATH_LEVEL_ORDINAL`) has no

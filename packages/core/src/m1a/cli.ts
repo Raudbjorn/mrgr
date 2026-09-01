@@ -28,7 +28,7 @@ Usage:
 
   <corpus.jsonl>   A schema-v2 corpus produced by \`mrgr-wp0 scan-local\`.
   --out FILE       Sidecar JSONL to append evidence records to.
-  --db PATH        mrgr-db/1 database to append evidence records to. The DB
+  --db PATH        mrgr-db/2 database to append evidence records to. The DB
                    must already exist and pass openDb's identity checks; the
                    CLI never creates it. --out and --db are mutually exclusive.
   --repo PATH      Repository to read blobs from. Defaults to each record's

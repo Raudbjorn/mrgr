@@ -45,7 +45,7 @@ Direct command errors from `mrgr-wp0`, `mrgr-evidence`, and `mrgr-db` are a sing
 
 | Component | State |
 |---|---|
-| `mrgr-db` — workspace SQLite store (mrgr-db/1) | works: corpus + evidence + ledger + runs; canonical export; JSONL import |
+| `mrgr-db` — workspace SQLite store (mrgr-db/2) | works: corpus + evidence + ledger + runs; canonical export; JSONL import |
 
 ## Persistence
 

@@ -40,7 +40,7 @@ function captureIo(): { io: CliIo; stdout: string[]; stderr: string[] } {
 
 /**
  * Build a real corpus JSONL from the e2e fixture and import it into a fresh
- * mrgr-db/1 file so `conflict_path` / `conflict_region` rows exist before the
+ * mrgr-db/2 file so `conflict_path` / `conflict_region` rows exist before the
  * CLI runs. The CLI never invents rows: it just appends evidence bundles that
  * point at regions the corpus already declared.
  */
