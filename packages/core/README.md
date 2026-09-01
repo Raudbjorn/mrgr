@@ -10,11 +10,11 @@ This package collects, replays, localizes and classifies. **It does not adjudica
 npm install @mrgr/core
 ```
 
-Requires Node ≥ 22.5.0 and **Git ≥ 2.38.0** (enforced, not assumed).
+Requires Node ≥ 22.13.0 and **Git ≥ 2.38.0** (enforced, not assumed).
 
-> The Node ≥ 22.5.0 floor is the package's declared `engines` value, and it
-> is a real requirement, not a conservative guess: `mrgr-db` is built on
-> `node:sqlite`, which does not exist before Node 22.5. The carried WP0
+> The Node ≥ 22.13.0 floor is the package's declared `engines` value, and it
+> is a real requirement, not a conservative guess: `mrgr-db` uses the
+> unflagged `node:sqlite` runtime available in Node 22.13.0. The carried WP0
 > evaluation modules (`src/evaluation/`) have no such dependency and would
 > run on an older Node, but the package as a whole does not.
 
