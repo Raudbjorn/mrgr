@@ -16,7 +16,8 @@ export type FailureKind =
 	| "ambiguous-channel"
 	| "schema"
 	| "fabricated-citation"
-	| "response-shape";
+	| "response-shape"
+	| "statistics";
 
 export interface TypedFailure {
 	readonly kind: FailureKind;

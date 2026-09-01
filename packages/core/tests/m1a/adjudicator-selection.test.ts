@@ -103,26 +103,54 @@ describe("selection statistics", () => {
 			[false, false, false, false, false, true],
 			[true, true, true, true, true, true],
 		);
-		expect(result).toMatchObject({ challengerOnly: 5, incumbentOnly: 0, discordant: 5 });
-		expect(result.pValue).toBeCloseTo(0.0625, 12);
+		expect(result).toMatchObject({ ok: true, value: { challengerOnly: 5, incumbentOnly: 0, discordant: 5 } });
+		if (!result.ok) return;
+		expect(result.value.pValue).toBeCloseTo(0.0625, 12);
 	});
 
 	it("applies Holm adjustment in p-value order while retaining input identities", () => {
-		expect(
-			holmAdjust([
-				{ id: "middle", pValue: 0.03 },
-				{ id: "small", pValue: 0.01 },
-				{ id: "large", pValue: 0.04 },
-			]),
-		).toEqual([
+		const result = holmAdjust([
+			{ id: "middle", pValue: 0.03 },
+			{ id: "small", pValue: 0.01 },
+			{ id: "large", pValue: 0.04 },
+		]);
+		expect(result).toMatchObject({ ok: true });
+		if (!result.ok) return;
+		expect(result.value).toEqual([
 			{ id: "middle", pValue: 0.03, adjustedPValue: 0.06, rank: 2 },
 			{ id: "small", pValue: 0.01, adjustedPValue: 0.03, rank: 1 },
 			{ id: "large", pValue: 0.04, adjustedPValue: 0.06, rank: 3 },
 		]);
 	});
 
+	it("counts no-discordance nulls as p=1 in the Holm correction family", () => {
+		const result = holmAdjust([
+			{ id: "no-discordance", pValue: null },
+			{ id: "challenger", pValue: 0.04 },
+		]);
+		expect(result).toEqual({
+			ok: true,
+			value: [
+				{ id: "no-discordance", pValue: null, adjustedPValue: null, rank: null },
+				{ id: "challenger", pValue: 0.04, adjustedPValue: 0.08, rank: 1 },
+			],
+		});
+	});
+
 	it("summarizes percentile latencies with a deterministic nearest-rank rule", () => {
-		expect(summarizePercentiles([30, 10, 20, 40, 50])).toEqual({ count: 5, p50: 30, p95: 50 });
+		expect(summarizePercentiles([30, 10, 20, 40, 50])).toEqual({
+			ok: true,
+			value: { count: 5, p50: 30, p95: 50 },
+		});
+	});
+
+	it("returns typed failures for malformed paired vectors, p-values, and latency samples", () => {
+		expect(pairedExactMcNemar([true], [true, false])).toMatchObject({ ok: false, error: { kind: "statistics" } });
+		expect(
+			pairedExactMcNemar(["not-a-boolean"] as unknown as boolean[], [true]),
+		).toMatchObject({ ok: false, error: { kind: "statistics" } });
+		expect(holmAdjust([{ id: "bad-p", pValue: 1.01 }])).toMatchObject({ ok: false, error: { kind: "statistics" } });
+		expect(summarizePercentiles([Number.NaN])).toMatchObject({ ok: false, error: { kind: "statistics" } });
 	});
 });
 
@@ -166,8 +194,9 @@ describe("winner selection", () => {
 				}),
 			],
 		});
-		expect(result.winner.pairId).toBe("incumbent");
-		expect(result.rejections[0]?.reasons).toContain("significant-arm-regression:selected");
+		expect(result).toMatchObject({ ok: true, value: { winner: { pairId: "incumbent" } } });
+		if (!result.ok) return;
+		expect(result.value.rejections[0]?.reasons).toContain("significant-arm-regression:selected");
 	});
 
 	it("blocks replacement when a hard gate fails", () => {
@@ -182,8 +211,9 @@ describe("winner selection", () => {
 				}),
 			],
 		});
-		expect(result.winner.pairId).toBe("incumbent");
-		expect(result.rejections[0]?.reasons).toContain("hard-gate:http");
+		expect(result).toMatchObject({ ok: true, value: { winner: { pairId: "incumbent" } } });
+		if (!result.ok) return;
+		expect(result.value.rejections[0]?.reasons).toContain("hard-gate:http");
 	});
 
 	it("retains the incumbent when no challenger is significantly better", () => {
@@ -191,8 +221,25 @@ describe("winner selection", () => {
 			incumbent: candidate("incumbent"),
 			challengers: [candidate("not-significant", { overall: { challengerOnly: 5, incumbentOnly: 0, pValue: 0.0625 } })],
 		});
-		expect(result.winner.pairId).toBe("incumbent");
-		expect(result.rejections[0]?.reasons).toContain("not-significantly-better-overall");
+		expect(result).toMatchObject({ ok: true, value: { winner: { pairId: "incumbent" } } });
+		if (!result.ok) return;
+		expect(result.value.rejections[0]?.reasons).toContain("not-significantly-better-overall");
+	});
+
+	it("retains the incumbent when a no-discordance challenger makes 0.04 adjust to 0.08", () => {
+		const result = selectWinner({
+			incumbent: candidate("incumbent"),
+			challengers: [
+				candidate("no-discordance", { overall: { challengerOnly: 0, incumbentOnly: 0, pValue: null } }),
+				candidate("adjusted-out", { overall: { challengerOnly: 6, incumbentOnly: 0, pValue: 0.04 } }),
+			],
+		});
+		expect(result).toMatchObject({
+			ok: true,
+			value: { winner: { pairId: "incumbent" }, overallHolm: expect.arrayContaining([
+				expect.objectContaining({ id: "adjusted-out", adjustedPValue: 0.08 }),
+			]) },
+		});
 	});
 
 	it("uses correctness, wrong decisions, halts, then warm p95 latency as the tie-break order", () => {
@@ -206,6 +253,17 @@ describe("winner selection", () => {
 				candidate("winner", { correct: 12, wrong: 1, halt: 1, warmP95LatencyMs: 10 }),
 			],
 		});
-		expect(result.winner.pairId).toBe("winner");
+		expect(result).toMatchObject({ ok: true, value: { winner: { pairId: "winner" } } });
+	});
+
+	it("uses a code-unit pair-id fallback when every stated tie-break is equal", () => {
+		const result = selectWinner({
+			incumbent: candidate("incumbent"),
+			challengers: [
+				candidate("ä", { correct: 12, wrong: 1, halt: 1, warmP95LatencyMs: 10 }),
+				candidate("z", { correct: 12, wrong: 1, halt: 1, warmP95LatencyMs: 10 }),
+			],
+		});
+		expect(result).toMatchObject({ ok: true, value: { winner: { pairId: "z" } } });
 	});
 });

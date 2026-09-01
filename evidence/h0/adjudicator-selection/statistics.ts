@@ -1,3 +1,5 @@
+import type { Result, TypedFailure } from "./types.js";
+
 export interface McNemarResult {
 	readonly incumbentOnly: number;
 	readonly challengerOnly: number;
@@ -30,27 +32,40 @@ function logChoose(n: number, k: number): number {
 	return value;
 }
 
+function statisticsFailure(message: string): Result<never, TypedFailure> {
+	return { ok: false, error: { kind: "statistics", message } };
+}
+
+export function isValidPValue(value: unknown): value is number | null {
+	return value === null || (typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1);
+}
+
 /** Exact two-sided binomial p-value for McNemar's discordant pairs. */
-export function exactTwoSidedBinomial(successes: number, trials: number): number | null {
+export function exactTwoSidedBinomial(successes: number, trials: number): Result<number | null, TypedFailure> {
 	if (!Number.isInteger(successes) || !Number.isInteger(trials) || successes < 0 || trials < 0 || successes > trials) {
-		throw new RangeError("successes and trials must be non-negative integers with successes <= trials");
+		return statisticsFailure("successes and trials must be non-negative integers with successes <= trials");
 	}
-	if (trials === 0) return null;
+	if (trials === 0) return { ok: true, value: null };
 	const observed = logChoose(trials, successes) - trials * Math.LN2;
 	let probability = 0;
 	for (let value = 0; value <= trials; value += 1) {
 		const candidate = logChoose(trials, value) - trials * Math.LN2;
 		if (candidate <= observed + 1e-12) probability += Math.exp(candidate);
 	}
-	return Math.min(1, probability);
+	return { ok: true, value: Math.min(1, probability) };
 }
 
 export function pairedExactMcNemar(
 	incumbentCorrect: readonly boolean[],
 	challengerCorrect: readonly boolean[],
-): McNemarResult {
+): Result<McNemarResult, TypedFailure> {
+	if (!Array.isArray(incumbentCorrect) || !Array.isArray(challengerCorrect) ||
+		incumbentCorrect.some((value) => typeof value !== "boolean") ||
+		challengerCorrect.some((value) => typeof value !== "boolean")) {
+		return statisticsFailure("paired McNemar vectors must contain only booleans");
+	}
 	if (incumbentCorrect.length !== challengerCorrect.length) {
-		throw new RangeError("paired McNemar vectors must have equal length");
+		return statisticsFailure("paired McNemar vectors must have equal length");
 	}
 	let incumbentOnly = 0;
 	let challengerOnly = 0;
@@ -65,37 +80,46 @@ export function pairedExactMcNemar(
 		else neitherCorrect += 1;
 	}
 	const discordant = incumbentOnly + challengerOnly;
-	return {
+	const pValue = exactTwoSidedBinomial(challengerOnly, discordant);
+	if (!pValue.ok) return pValue;
+	return { ok: true, value: {
 		incumbentOnly,
 		challengerOnly,
 		bothCorrect,
 		neitherCorrect,
 		discordant,
-		pValue: exactTwoSidedBinomial(challengerOnly, discordant),
-	};
+		pValue: pValue.value,
+	} };
 }
 
 /** Holm-Bonferroni correction; null means the paired test had no discordance. */
-export function holmAdjust(values: readonly HolmInput[]): HolmAdjustedPValue[] {
+export function holmAdjust(values: readonly HolmInput[]): Result<HolmAdjustedPValue[], TypedFailure> {
+	for (const value of values) {
+		if (!isValidPValue(value.pValue)) return statisticsFailure(`p-value for ${value.id} must be null or a finite number in [0, 1]`);
+	}
 	const sortable = values
 		.map((value, index) => ({ ...value, index }))
-		.filter((value): value is HolmInput & { index: number; pValue: number } => value.pValue !== null)
-		.sort((left, right) => left.pValue - right.pValue || left.index - right.index);
+		.map((value) => ({ ...value, correctionPValue: value.pValue ?? 1 }))
+		.sort((left, right) => left.correctionPValue - right.correctionPValue || left.index - right.index);
 	const adjusted = new Map<number, { adjustedPValue: number; rank: number }>();
 	let previous = 0;
+	let nonNullRank = 0;
 	for (let index = 0; index < sortable.length; index += 1) {
 		const value = sortable[index]!;
-		const correction = value.pValue * (sortable.length - index);
+		const correction = value.correctionPValue * (sortable.length - index);
 		const adjustedPValue = Math.min(1, Math.max(previous, correction));
 		previous = adjustedPValue;
-		adjusted.set(value.index, { adjustedPValue, rank: index + 1 });
+		if (value.pValue !== null) {
+			nonNullRank += 1;
+			adjusted.set(value.index, { adjustedPValue, rank: nonNullRank });
+		}
 	}
-	return values.map((value, index) => {
+	return { ok: true, value: values.map((value, index) => {
 		const result = adjusted.get(index);
 		return result === undefined
 			? { ...value, adjustedPValue: null, rank: null }
 			: { ...value, ...result };
-	});
+	}) };
 }
 
 function nearestRank(sorted: readonly number[], percentile: number): number | null {
@@ -104,10 +128,10 @@ function nearestRank(sorted: readonly number[], percentile: number): number | nu
 }
 
 /** Stable nearest-rank p50/p95 summaries for measured warm latencies. */
-export function summarizePercentiles(samples: readonly number[]): PercentileSummary {
+export function summarizePercentiles(samples: readonly number[]): Result<PercentileSummary, TypedFailure> {
 	if (samples.some((sample) => !Number.isFinite(sample) || sample < 0)) {
-		throw new RangeError("latency samples must be finite non-negative numbers");
+		return statisticsFailure("latency samples must be finite non-negative numbers");
 	}
 	const sorted = [...samples].sort((left, right) => left - right);
-	return { count: sorted.length, p50: nearestRank(sorted, 0.5), p95: nearestRank(sorted, 0.95) };
+	return { ok: true, value: { count: sorted.length, p50: nearestRank(sorted, 0.5), p95: nearestRank(sorted, 0.95) } };
 }

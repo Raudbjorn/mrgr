@@ -1,5 +1,5 @@
-import type { CampaignArm } from "./types.js";
-import { holmAdjust, type HolmAdjustedPValue } from "./statistics.js";
+import type { CampaignArm, Result, TypedFailure } from "./types.js";
+import { holmAdjust, isValidPValue, type HolmAdjustedPValue } from "./statistics.js";
 import type { HardGateEvaluation } from "./gates.js";
 
 export interface DirectionalComparison {
@@ -40,7 +40,20 @@ function isSignificant(pValue: number | null, alpha: number): boolean {
 
 function compareTieBreak(left: SelectionCandidate, right: SelectionCandidate): number {
 	return right.correct - left.correct || left.wrong - right.wrong || left.halt - right.halt ||
-		left.warmP95LatencyMs - right.warmP95LatencyMs || left.pairId.localeCompare(right.pairId);
+		left.warmP95LatencyMs - right.warmP95LatencyMs || compareCodeUnits(left.pairId, right.pairId);
+}
+
+function compareCodeUnits(left: string, right: string): number {
+	const length = Math.min(left.length, right.length);
+	for (let index = 0; index < length; index += 1) {
+		const difference = left.charCodeAt(index) - right.charCodeAt(index);
+		if (difference !== 0) return difference;
+	}
+	return left.length - right.length;
+}
+
+function statisticsFailure(message: string): Result<never, TypedFailure> {
+	return { ok: false, error: { kind: "statistics", message } };
 }
 
 /**
@@ -51,13 +64,22 @@ export function selectWinner(input: {
 	readonly incumbent: SelectionCandidate;
 	readonly challengers: readonly SelectionCandidate[];
 	readonly alpha?: number;
-}): SelectionResult {
+}): Result<SelectionResult, TypedFailure> {
 	const alpha = input.alpha ?? 0.05;
+	if (!Number.isFinite(alpha) || alpha <= 0 || alpha > 1) {
+		return statisticsFailure("selection alpha must be a finite number in (0, 1]");
+	}
+	for (const challenger of input.challengers) {
+		for (const arm of challenger.arms) {
+			if (!isValidPValue(arm.pValue)) return statisticsFailure(`arm p-value for ${challenger.pairId}/${arm.arm} must be null or a finite number in [0, 1]`);
+		}
+	}
 	const overallHolm = holmAdjust(input.challengers.map((candidate) => ({
 		id: candidate.pairId,
 		pValue: candidate.overall.pValue,
 	})));
-	const adjustedByPair = new Map(overallHolm.map((result) => [result.id, result]));
+	if (!overallHolm.ok) return overallHolm;
+	const adjustedByPair = new Map(overallHolm.value.map((result) => [result.id, result]));
 	const eligible: SelectionCandidate[] = [];
 	const rejections: SelectionRejection[] = [];
 	for (const challenger of input.challengers) {
@@ -77,7 +99,7 @@ export function selectWinner(input: {
 		if (reasons.length === 0) eligible.push(challenger);
 		else rejections.push({ pairId: challenger.pairId, reasons });
 	}
-	if (eligible.length === 0) return { winner: input.incumbent, overallHolm, rejections };
+	if (eligible.length === 0) return { ok: true, value: { winner: input.incumbent, overallHolm: overallHolm.value, rejections } };
 	eligible.sort(compareTieBreak);
-	return { winner: eligible[0]!, overallHolm, rejections };
+	return { ok: true, value: { winner: eligible[0]!, overallHolm: overallHolm.value, rejections } };
 }
