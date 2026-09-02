@@ -1,42 +1,25 @@
 import { createHash } from "node:crypto";
-import { readFile, stat } from "node:fs/promises";
+import { lstat } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 
+import { HARD_GATE_FAILURE_KINDS, evaluateHardGates, type HardGateEvaluation, type HardGateFailureKind } from "./gates.js";
 import {
-	CAMPAIGN_ARMS,
-	HARD_GATE_FAILURE_KINDS,
-	buildCampaignMessages,
-	evaluateHardGates,
-	holmAdjust,
-	pairedExactMcNemar,
-	parseSourceTags,
+	CAMPAIGN_CORPUS_MAX_BYTES,
+	CAMPAIGN_RECORDS_MAX_BYTES,
+	campaignRecordKey,
+	loadCampaignManifest,
 	planCampaignPair,
-	selectWinner,
-	summarizePercentiles,
-	validateDecision,
-	type CampaignArm,
-	type CampaignCallRecord,
+	readBoundedCampaignFile,
+	validateCampaignCallRecord,
 	type CampaignManifest,
 	type CampaignPair,
 	type CampaignPlan,
-	type HardGateEvaluation,
-	type HardGateFailureKind,
-	type McNemarResult,
-	type PercentileSummary,
-	type Result,
-	type SelectionCandidate,
-} from "./index.js";
+} from "./runner.js";
+import { selectWinner, type SelectionCandidate } from "./selection.js";
+import { holmAdjust, pairedExactMcNemar, summarizePercentiles, type McNemarResult, type PercentileSummary } from "./statistics.js";
+import { CAMPAIGN_ARMS, type CampaignArm, type CampaignCallRecord, type Result } from "./types.js";
 
-const MANIFEST_MAX_BYTES = 1_048_576;
-const CORPUS_MAX_BYTES = 134_217_728;
-const RECORDS_MAX_BYTES = 33_554_432;
 const SELECTION_ALPHA = 0.05;
-const SHA256 = /^[a-f0-9]{64}$/;
-const RECORD_KEYS = [
-	"campaignId", "pairId", "identityDigest", "model", "runtime", "cache", "serverConfiguration",
-	"promptId", "tripleId", "arm", "repeat", "temperature", "seed", "timings", "tokens",
-	"decision", "citations", "schemaValid", "answerSourceChannel", "failure",
-] as const;
 
 interface CorpusResolution {
 	readonly triple_key: string;
@@ -174,111 +157,18 @@ function runtimeIdentity(pair: CampaignPair): Omit<CampaignPair["runtime"], "dir
 	};
 }
 
-async function readBounded(path: string, maximumBytes: number, label: string): Promise<Result<string>> {
+async function pathEntryExists(path: string): Promise<Result<boolean>> {
 	try {
-		const metadata = await stat(path);
-		if (!metadata.isFile()) return failure(`${label} is not a regular file: ${path}`);
-		if (metadata.size > maximumBytes) return failure(`${label} exceeds ${maximumBytes} bytes: ${path}`);
-		return { ok: true, value: await readFile(path, "utf8") };
+		await lstat(path);
+		return { ok: true, value: true };
 	} catch (error) {
-		return failure(`could not read ${label}: ${(error as Error).message}`, { path });
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return { ok: true, value: false };
+		return failure(`could not inspect possible started evidence: ${(error as Error).message}`, { path });
 	}
 }
 
 function resolveManifestInput(manifestPath: string, inputPath: string): string {
 	return resolve(dirname(manifestPath), inputPath);
-}
-
-async function loadManifestBounded(manifestPath: string): Promise<Result<CampaignManifest>> {
-	const text = await readBounded(manifestPath, MANIFEST_MAX_BYTES, "campaign manifest");
-	if (!text.ok) return text;
-	try {
-		const parsed: unknown = JSON.parse(text.value);
-		if (!isObject(parsed) || !isObject(parsed.corpus) || typeof parsed.corpus.path !== "string") {
-			return failure(`campaign manifest has no corpus path: ${manifestPath}`);
-		}
-		const corpusPath = resolveManifestInput(manifestPath, parsed.corpus.path);
-		const corpusMetadata = await stat(corpusPath);
-		if (!corpusMetadata.isFile() || corpusMetadata.size > CORPUS_MAX_BYTES) {
-			return failure(`campaign corpus is not a bounded regular file: ${corpusPath}`);
-		}
-		return { ok: true, value: parsed as unknown as CampaignManifest };
-	} catch (error) {
-		return failure(`campaign manifest is not valid JSON: ${(error as Error).message}`, { manifestPath });
-	}
-}
-
-function exactKeys(value: Record<string, unknown>, expected: readonly string[]): boolean {
-	const actual = Object.keys(value).sort(compareCodeUnits);
-	const sortedExpected = [...expected].sort(compareCodeUnits);
-	return actual.length === sortedExpected.length && actual.every((key, index) => key === sortedExpected[index]);
-}
-
-function recordKey(record: Pick<CampaignCallRecord, "tripleId" | "arm" | "repeat">): string {
-	return `${record.tripleId}|${record.arm}|${record.repeat}`;
-}
-
-function validateFailure(value: unknown): boolean {
-	if (!isObject(value) || typeof value.kind !== "string" || typeof value.message !== "string" || value.message === "") return false;
-	return ["transport", "timeout", "http", "ambiguous-channel", "schema", "fabricated-citation", "response-shape"].includes(value.kind);
-}
-
-function validateRecord(value: unknown, plan: CampaignPlan, callIndex: ReadonlyMap<string, CampaignPlan["calls"][number]>): Result<CampaignCallRecord> {
-	if (!isObject(value) || !exactKeys(value, RECORD_KEYS)) return failure("record has an incomplete or unexpected shape");
-	if (typeof value.tripleId !== "string" || !CAMPAIGN_ARMS.includes(value.arm as CampaignArm) || !Number.isInteger(value.repeat)) {
-		return failure("record has an invalid pairing key");
-	}
-	const key = recordKey(value as unknown as CampaignCallRecord);
-	const call = callIndex.get(key);
-	if (call === undefined) return failure(`record key is not in the planned workload: ${key}`);
-	if (value.campaignId !== plan.manifest.campaignId || value.pairId !== plan.pair.pairId || value.promptId !== `${call.tripleId}|${call.arm}` ||
-		value.tripleId !== call.tripleId || value.arm !== call.arm || value.repeat !== call.repeat || value.temperature !== call.temperature || value.seed !== call.seed) {
-		return failure(`record has mixed identity or conditions: ${plan.manifest.stage}/${plan.pair.pairId}/${key}`);
-	}
-	if (typeof value.identityDigest !== "string" || !SHA256.test(value.identityDigest) ||
-		!equalJson(value.model, plan.pair.model) || !equalJson(value.runtime, runtimeIdentity(plan.pair)) ||
-		!equalJson(value.cache, plan.pair.cache) || !equalJson(value.serverConfiguration, plan.pair.serverConfiguration)) {
-		return failure(`record has mixed identity or conditions: ${plan.manifest.stage}/${plan.pair.pairId}/${key}`);
-	}
-	if (!isObject(value.timings) || typeof value.timings.totalMs !== "number" || !Number.isFinite(value.timings.totalMs) || value.timings.totalMs < 0 || typeof value.timings.warm !== "boolean" ||
-		(value.timings.promptMs !== undefined && (typeof value.timings.promptMs !== "number" || !Number.isFinite(value.timings.promptMs) || value.timings.promptMs < 0)) ||
-		(value.timings.generationMs !== undefined && (typeof value.timings.generationMs !== "number" || !Number.isFinite(value.timings.generationMs) || value.timings.generationMs < 0))) {
-		return failure(`record has invalid timings: ${plan.manifest.stage}/${plan.pair.pairId}/${key}`);
-	}
-	if (!isObject(value.tokens) || !Number.isInteger(value.tokens.input) || (value.tokens.input as number) < 0 || !Number.isInteger(value.tokens.output) || (value.tokens.output as number) < 0) {
-		return failure(`record has invalid token counts: ${plan.manifest.stage}/${plan.pair.pairId}/${key}`);
-	}
-	if (!Array.isArray(value.citations) || !value.citations.every((citation) => typeof citation === "string") || typeof value.schemaValid !== "boolean" ||
-		(value.answerSourceChannel !== null && value.answerSourceChannel !== "content" && value.answerSourceChannel !== "reasoning_content") ||
-		(value.failure !== null && !validateFailure(value.failure))) {
-		return failure(`record has invalid response fields: ${plan.manifest.stage}/${plan.pair.pairId}/${key}`);
-	}
-	const decision = value.decision === null ? null : validateDecision(value.decision);
-	if (decision !== null && !decision.ok) return failure(`record has an invalid decision: ${plan.manifest.stage}/${plan.pair.pairId}/${key}`);
-	if (decision !== null && !equalJson(value.citations, parseSourceTags(decision.value.reason))) {
-		return failure(`record citations do not match its decision: ${plan.manifest.stage}/${plan.pair.pairId}/${key}`);
-	}
-	const fabricated = (value.citations as string[]).filter((citation) => !buildCampaignMessages(call.triple, call.arm).exposedIds.includes(citation));
-	if (value.failure === null && (decision === null || value.schemaValid !== true || value.answerSourceChannel === null)) {
-		return failure(`record has inconsistent success state: ${plan.manifest.stage}/${plan.pair.pairId}/${key}`);
-	}
-	if (value.failure === null && fabricated.length > 0) {
-		return failure(`record success has fabricated citations: ${plan.manifest.stage}/${plan.pair.pairId}/${key}`);
-	}
-	if (value.failure !== null && isObject(value.failure)) {
-		if (value.failure.kind === "fabricated-citation") {
-			if (decision === null || value.schemaValid !== true || value.answerSourceChannel === null || fabricated.length === 0 ||
-				!isObject(value.failure.details) || !exactKeys(value.failure.details, ["fabricated"]) || !equalJson(value.failure.details.fabricated, fabricated)) {
-				return failure(`record has inconsistent fabricated-citation state: ${plan.manifest.stage}/${plan.pair.pairId}/${key}`);
-			}
-		} else {
-			const channelAllowed = value.failure.kind === "schema" && value.answerSourceChannel === "content";
-			if (decision !== null || value.schemaValid !== false || value.citations.length !== 0 || (value.answerSourceChannel !== null && !channelAllowed)) {
-				return failure(`record has inconsistent failure state: ${plan.manifest.stage}/${plan.pair.pairId}/${key}`);
-			}
-		}
-	}
-	return { ok: true, value: value as unknown as CampaignCallRecord };
 }
 
 function historicalDecisionMatch(decision: CampaignCallRecord["decision"], triple: CorpusResolution): boolean {
@@ -299,10 +189,10 @@ function historicalDecisionMatch(decision: CampaignCallRecord["decision"], tripl
 
 async function loadResolutions(manifestPath: string, manifest: CampaignManifest): Promise<Result<ReadonlyMap<string, CorpusResolution>>> {
 	const path = resolveManifestInput(manifestPath, manifest.corpus.path);
-	const text = await readBounded(path, CORPUS_MAX_BYTES, "campaign corpus");
-	if (!text.ok) return text;
+	const bytes = await readBoundedCampaignFile(path, CAMPAIGN_CORPUS_MAX_BYTES, "corpus");
+	if (!bytes.ok) return bytes;
 	const resolutions = new Map<string, CorpusResolution>();
-	for (const [lineIndex, line] of text.value.split("\n").entries()) {
+	for (const [lineIndex, line] of bytes.value.toString("utf8").split("\n").entries()) {
 		if (line === "") continue;
 		try {
 			const value: unknown = JSON.parse(line);
@@ -324,19 +214,19 @@ async function loadResolutions(manifestPath: string, manifest: CampaignManifest)
 
 async function loadStage(root: string, expectedStage: "compatibility" | "quality"): Promise<Result<LoadedStage>> {
 	const manifestPath = join(root, expectedStage, "manifest.json");
-	const boundedManifest = await loadManifestBounded(manifestPath);
-	if (!boundedManifest.ok) return boundedManifest;
-	if (boundedManifest.value.stage !== expectedStage) return failure(`${expectedStage}/manifest.json declares stage ${boundedManifest.value.stage}`);
-	const resolutions = await loadResolutions(manifestPath, boundedManifest.value);
+	const manifest = await loadCampaignManifest(manifestPath, true);
+	if (!manifest.ok) return manifest;
+	if (manifest.value.stage !== expectedStage) return failure(`${expectedStage}/manifest.json declares stage ${manifest.value.stage}`);
+	const resolutions = await loadResolutions(manifestPath, manifest.value);
 	if (!resolutions.ok) return resolutions;
 	const pairs = new Map<string, LoadedStagePair>();
-	for (const declaredPair of boundedManifest.value.pairs) {
+	for (const declaredPair of manifest.value.pairs) {
 		const planned = await planCampaignPair({ manifestPath, pairId: declaredPair.pairId, allowNonLoopback: true });
 		if (!planned.ok) return planned;
 		const recordPath = join(root, expectedStage, "records", `${declaredPair.pairId}.jsonl`);
-		const text = await readBounded(recordPath, RECORDS_MAX_BYTES, `${expectedStage}/${declaredPair.pairId} records`);
-		if (!text.ok) return text;
-		const lines = text.value.split("\n").filter((line) => line !== "");
+		const bytes = await readBoundedCampaignFile(recordPath, CAMPAIGN_RECORDS_MAX_BYTES, `${expectedStage}/${declaredPair.pairId} records`);
+		if (!bytes.ok) return bytes;
+		const lines = bytes.value.toString("utf8").split("\n").filter((line) => line !== "");
 		if (lines.length !== planned.value.calls.length) {
 			return failure(`${expectedStage}/${declaredPair.pairId} is incomplete: expected ${planned.value.calls.length} records, found ${lines.length}`);
 		}
@@ -345,9 +235,14 @@ async function loadStage(root: string, expectedStage: "compatibility" | "quality
 		for (const [lineIndex, line] of lines.entries()) {
 			let parsed: unknown;
 			try { parsed = JSON.parse(line); } catch { return failure(`${expectedStage}/${declaredPair.pairId} record line ${lineIndex + 1} is not valid JSON`); }
-			const validated = validateRecord(parsed, planned.value, callIndex);
+			if (!isObject(parsed) || typeof parsed.tripleId !== "string" || !CAMPAIGN_ARMS.includes(parsed.arm as CampaignArm) || !Number.isInteger(parsed.repeat)) {
+				return failure(`record line ${lineIndex + 1} does not have a valid record key`);
+			}
+			const key = campaignRecordKey({ tripleId: parsed.tripleId, arm: parsed.arm as CampaignArm, repeat: parsed.repeat as number });
+			const call = callIndex.get(key);
+			if (call === undefined) return failure(`existing record key is not in this pair workload: ${key}`);
+			const validated = validateCampaignCallRecord(parsed, planned.value, call);
 			if (!validated.ok) return validated;
-			const key = recordKey(validated.value);
 			if (records.has(key)) return failure(`${expectedStage}/${declaredPair.pairId} has duplicate record key ${key}`);
 			records.set(key, validated.value);
 		}
@@ -364,7 +259,7 @@ async function loadStage(root: string, expectedStage: "compatibility" | "quality
 		}
 		pairs.set(declaredPair.pairId, { plan: planned.value, records: orderedRecords, correctByKey });
 	}
-	return { ok: true, value: { manifest: boundedManifest.value, pairs, resolutions: resolutions.value } };
+	return { ok: true, value: { manifest: manifest.value, pairs, resolutions: resolutions.value } };
 }
 
 function validateCrossStage(compatibility: LoadedStage, quality: LoadedStage): Result<void> {
@@ -439,7 +334,7 @@ function measuredQuality(pair: LoadedStagePair): Result<QualityMeasured> {
 		"full-bundle": emptyCounts(),
 	};
 	for (const record of pair.records) {
-		const correct = pair.correctByKey.get(recordKey(record)) ?? false;
+		const correct = pair.correctByKey.get(campaignRecordKey(record)) ?? false;
 		overall = addOutcome(overall, record, correct);
 		arms[record.arm] = addOutcome(arms[record.arm], record, correct);
 	}
@@ -492,6 +387,14 @@ export async function aggregateCampaign(options: AggregateCampaignOptions): Prom
 	if (!quality.ok) return quality;
 	const crossStage = validateCrossStage(compatibility.value, quality.value);
 	if (!crossStage.ok) return crossStage;
+	const qualityPairIds = new Set(quality.value.manifest.pairs.map((pair) => pair.pairId));
+	for (const pair of compatibility.value.manifest.pairs) {
+		if (!qualityPairIds.has(pair.pairId)) {
+			const orphan = await pathEntryExists(join(root, "quality", "records", `${pair.pairId}.jsonl`));
+			if (!orphan.ok) return orphan;
+			if (orphan.value) return failure(`quality record file exists for manifest-absent pair ${pair.pairId}`);
+		}
+	}
 
 	const pairs: PairAggregate[] = [];
 	for (const declaredPair of compatibility.value.manifest.pairs) {
@@ -626,6 +529,13 @@ export function renderCampaignReport(aggregate: CampaignAggregate): string {
 			"| --- | ---: | ---: | ---: | ---: |",
 			...aggregate.comparisons.map((comparison) => `| ${comparison.challengerPairId} | ${comparison.overall.challengerOnly} | ${comparison.overall.incumbentOnly} | ${formatPValue(comparison.overall.pValue)} | ${formatPValue(comparison.holmAdjustedPValue)} |`),
 		].join("\n");
+	const selectionRationale = aggregate.selection.rejections.length === 0
+		? "No measured challenger was rejected by the statistical or hard-gate criteria."
+		: [
+			"| pair | disposition | rationale |",
+			"| --- | --- | --- |",
+			...aggregate.selection.rejections.map((rejection) => `| ${rejection.pairId} | retained incumbent | ${rejection.reasons.join(", ")} |`),
+		].join("\n");
 	return [
 		`# H0 adjudicator-selection campaign: ${aggregate.campaign.campaignId}`,
 		"",
@@ -659,6 +569,12 @@ export function renderCampaignReport(aggregate: CampaignAggregate): string {
 		"## Paired quality comparisons",
 		"",
 		comparisons,
+		"",
+		"## Selection rationale",
+		"",
+		`Winner: **${aggregate.selection.winnerPairId}** at alpha ${aggregate.selection.alpha}.`,
+		"",
+		selectionRationale,
 		"",
 		"## Historical and downstream boundaries",
 		"",

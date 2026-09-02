@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import {
 	aggregateCampaign,
+	campaignIdentityDigest,
 	planCampaignPair,
 	renderCampaignReport,
 	stableAggregateJson,
@@ -111,7 +112,7 @@ async function writeCampaignFixture(options: FixtureOptions = {}): Promise<{
 				return {
 					campaignId: manifest.campaignId,
 					pairId,
-					identityDigest: sha256(`${stage}|${pairId}|${call.tripleId}|${call.arm}|${call.repeat}`),
+					identityDigest: campaignIdentityDigest(plan.value, call),
 					model: plan.value.pair.model,
 					runtime: {
 						repository: plan.value.pair.runtime.repository,
@@ -172,7 +173,73 @@ describe("adjudicator-selection campaign aggregation", () => {
 		const result = await aggregateCampaign({ campaignRoot: fixture.root });
 
 		expect(result).toMatchObject({ ok: false, error: { kind: "startup" } });
-		if (!result.ok) expect(result.error.message).toContain("mixed identity or conditions");
+		if (!result.ok) expect(result.error.message).toBe("existing record identity does not match current pair");
+	});
+
+	it("rejects a transplanted canonical digest from another planned call", async () => {
+		const fixture = await writeCampaignFixture();
+		const path = fixture.recordPaths["quality/challenger-a"]!;
+		const lines = (await readFile(path, "utf8")).trimEnd().split("\n");
+		const first = JSON.parse(lines[0]!) as CampaignCallRecord;
+		const second = JSON.parse(lines[1]!) as CampaignCallRecord;
+		lines[0] = JSON.stringify({ ...first, identityDigest: second.identityDigest });
+		await writeFile(path, lines.join("\n") + "\n");
+
+		const result = await aggregateCampaign({ campaignRoot: fixture.root });
+
+		expect(result).toMatchObject({ ok: false, error: { kind: "startup", message: "record identity digest does not match current call" } });
+	});
+
+	it("rejects an orphan quality record file for a manifest-absent pair", async () => {
+		const fixture = await writeCampaignFixture({
+			compatibilityPairs: ["incumbent", "challenger-a"],
+			qualityPairs: ["incumbent"],
+		});
+		await writeFile(
+			join(fixture.root, "quality", "records", "challenger-a.jsonl"),
+			await readFile(fixture.recordPaths["compatibility/challenger-a"]!, "utf8"),
+		);
+
+		const result = await aggregateCampaign({ campaignRoot: fixture.root });
+
+		expect(result).toMatchObject({ ok: false, error: { kind: "startup" } });
+		if (!result.ok) expect(result.error.message).toContain("quality record file exists for manifest-absent pair challenger-a");
+	});
+
+	it("returns typed failures for malformed manifests through the API and CLI", async () => {
+		const fixture = await writeCampaignFixture();
+		const manifestPath = join(fixture.root, "quality", "manifest.json");
+		const manifest = JSON.parse(await readFile(manifestPath, "utf8")) as CampaignManifest;
+		await writeFile(manifestPath, JSON.stringify({ ...manifest, pairs: null }) + "\n");
+
+		const result = await aggregateCampaign({ campaignRoot: fixture.root }).catch((error: unknown) => ({ threw: error }));
+		const stderr: string[] = [];
+		const exitCode = await aggregateMain(["--campaign-root", fixture.root], {
+			stdout: () => undefined,
+			stderr: (line) => stderr.push(line),
+		}).catch(() => -1);
+
+		expect(result).toMatchObject({ ok: false, error: { kind: "startup", message: "manifest pairs must be a non-empty array" } });
+		expect(exitCode).toBe(1);
+		expect(JSON.parse(stderr[0]!)).toMatchObject({ kind: "startup", message: "manifest pairs must be a non-empty array" });
+	});
+
+	it("rejects a decision schema that exceeds the bounded planning input limit", async () => {
+		const fixture = await writeCampaignFixture();
+		const oversizedSchema = `${" ".repeat(1_048_577)}{}\n`;
+		await writeFile(join(fixture.root, "decision-schema.json"), oversizedSchema);
+		for (const stage of ["compatibility", "quality"] as const) {
+			const manifestPath = join(fixture.root, stage, "manifest.json");
+			const manifest = JSON.parse(await readFile(manifestPath, "utf8")) as CampaignManifest;
+			await writeFile(manifestPath, JSON.stringify({
+				...manifest,
+				decisionSchema: { ...manifest.decisionSchema, sha256: sha256(oversizedSchema) },
+			}) + "\n");
+		}
+
+		const result = await aggregateCampaign({ campaignRoot: fixture.root });
+
+		expect(result).toMatchObject({ ok: false, error: { kind: "startup", message: expect.stringContaining("decision schema exceeds") } });
 	});
 
 	it("rejects malformed fabricated-citation state in a started compatibility pair", async () => {
@@ -192,7 +259,30 @@ describe("adjudicator-selection campaign aggregation", () => {
 		const result = await aggregateCampaign({ campaignRoot: fixture.root });
 
 		expect(result).toMatchObject({ ok: false, error: { kind: "startup" } });
-		if (!result.ok) expect(result.error.message).toContain("inconsistent fabricated-citation state");
+		if (!result.ok) expect(result.error.message).toBe("existing record has invalid response fields");
+	});
+
+	it("rejects whitespace-only failure messages with the runner's strict record contract", async () => {
+		const fixture = await writeCampaignFixture({
+			compatibilityPairs: ["incumbent", "challenger-a"],
+			qualityPairs: ["incumbent"],
+		});
+		const path = fixture.recordPaths["compatibility/challenger-a"]!;
+		const lines = (await readFile(path, "utf8")).trimEnd().split("\n");
+		const record = JSON.parse(lines[0]!) as CampaignCallRecord;
+		lines[0] = JSON.stringify({
+			...record,
+			decision: null,
+			citations: [],
+			schemaValid: false,
+			answerSourceChannel: null,
+			failure: { kind: "transport", message: "   " },
+		});
+		await writeFile(path, lines.join("\n") + "\n");
+
+		const result = await aggregateCampaign({ campaignRoot: fixture.root });
+
+		expect(result).toMatchObject({ ok: false, error: { kind: "startup", message: "existing record has invalid response fields" } });
 	});
 
 	it("derives exact paired outcomes, Holm results, warm latency, and a deterministic winner across challengers", async () => {
@@ -267,6 +357,27 @@ describe("adjudicator-selection campaign aggregation", () => {
 		expect(report).toContain("The 2026-08-31 result remains historical evidence");
 		expect(report).toContain("Whole-H0-artifact research tasks are not the merge-adjudicator selection criterion");
 		expect(report).toContain("Any production pin update and any full H0 rerun are separate work");
+	});
+
+	it("reports incumbent retention caused by a significant arm regression", async () => {
+		const fixture = await writeCampaignFixture({
+			compatibilityPairs: ["incumbent", "challenger-a"],
+			qualityPairs: ["incumbent", "challenger-a"],
+			decision: (stage, pairId, ordinal) => {
+				if (stage === "compatibility") return "keep_ours";
+				const selectedArm = ordinal % 9 >= 3 && ordinal % 9 <= 5;
+				return pairId === "incumbent"
+					? (selectedArm ? "keep_ours" : "keep_theirs")
+					: (selectedArm ? "keep_theirs" : "keep_ours");
+			},
+		});
+		const result = await aggregateCampaign({ campaignRoot: fixture.root });
+		if (!result.ok) throw new Error(result.error.message);
+
+		const report = renderCampaignReport(result.value);
+
+		expect(result.value.selection.winnerPairId).toBe("incumbent");
+		expect(report).toContain("significant-arm-regression:selected");
 	});
 
 	it("writes outputs atomically inside the campaign root without modifying the historical report", async () => {

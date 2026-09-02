@@ -248,6 +248,29 @@ describe("adjudicator selection campaign runner", () => {
 		expect(await planCampaignPair({ manifestPath, pairId: "absent" })).toMatchObject({ ok: false, error: { kind: "startup", message: "unknown pair id: absent" } });
 	});
 
+	it("bounds manifest and decision-schema reads before planning", async () => {
+		const directory = await fixtureDirectory();
+		const { manifestPath, manifest } = await writeFixtureManifest(directory, "compatibility");
+		await writeFile(manifestPath, `${JSON.stringify(manifest)}${" ".repeat(1_048_577)}`);
+
+		expect(await planCampaignPair({ manifestPath, pairId: "challenger" })).toMatchObject({
+			ok: false,
+			error: { kind: "startup", message: expect.stringContaining("manifest exceeds") },
+		});
+
+		const oversizedSchema = `${" ".repeat(1_048_577)}{}\n`;
+		await writeFile(join(directory, "decision-schema.json"), oversizedSchema);
+		await writeFile(manifestPath, JSON.stringify({
+			...manifest,
+			decisionSchema: { ...manifest.decisionSchema, sha256: sha256(oversizedSchema) },
+		}) + "\n");
+
+		expect(await planCampaignPair({ manifestPath, pairId: "challenger" })).toMatchObject({
+			ok: false,
+			error: { kind: "startup", message: expect.stringContaining("decision schema exceeds") },
+		});
+	});
+
 	it("sends the model request schema and atomically records one isolated compatibility pair", async () => {
 		const directory = await fixtureDirectory();
 		const server = await fixtureServer();

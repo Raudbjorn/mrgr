@@ -51,7 +51,13 @@ export async function main(args: readonly string[], io: CliIo = systemIo): Promi
 		return parsed.exitCode;
 	}
 	const root = resolve(parsed.campaignRoot);
-	const aggregate = await aggregateCampaign({ campaignRoot: root });
+	let aggregate: Awaited<ReturnType<typeof aggregateCampaign>>;
+	try {
+		aggregate = await aggregateCampaign({ campaignRoot: root });
+	} catch (error) {
+		io.stderr(JSON.stringify({ kind: "startup", message: `unexpected aggregation failure: ${(error as Error).message}` }));
+		return 1;
+	}
 	if (!aggregate.ok) {
 		io.stderr(JSON.stringify(aggregate.error));
 		return 1;
@@ -79,4 +85,3 @@ export async function main(args: readonly string[], io: CliIo = systemIo): Promi
 if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href) {
 	main(process.argv.slice(2)).then((exitCode) => { process.exitCode = exitCode; });
 }
-

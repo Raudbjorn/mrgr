@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { constants, existsSync, openSync, readFileSync, unlinkSync, writeSync, closeSync } from "node:fs";
-import { mkdir, readFile } from "node:fs/promises";
+import { mkdir, open } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 
 import { validateDecision } from "./decision.js";
@@ -14,6 +14,10 @@ const GIT_SHA = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
 const PAIR_ID = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/;
 const ARMS: readonly CampaignArm[] = CAMPAIGN_ARMS;
 const MAX_RESPONSE_BYTES = 1_048_576;
+export const CAMPAIGN_MANIFEST_MAX_BYTES = 1_048_576;
+export const CAMPAIGN_DECISION_SCHEMA_MAX_BYTES = 1_048_576;
+export const CAMPAIGN_CORPUS_MAX_BYTES = 134_217_728;
+export const CAMPAIGN_RECORDS_MAX_BYTES = 33_554_432;
 const PINNED_RUNTIME_COMMIT = "ca41ef399ad791c53e17c5bccc92aa5663287bf4";
 const SECRET_KEY = /(?:api[-_]?key|authorization|password|secret|(?:access|auth|bearer|id|refresh|session)[-_]?token|(?:^|[-_])token(?:$|[-_]))/i;
 /** Exhaustive map: adding a Task 1 FailureKind requires an explicit resume policy. */
@@ -206,7 +210,7 @@ function sampleTriples(triples: readonly CampaignTriple[], count: number, seed: 
 	return selected;
 }
 
-function validateManifest(manifest: unknown, allowNonLoopback: boolean): Result<CampaignManifest> {
+export function validateCampaignManifest(manifest: unknown, allowNonLoopback: boolean): Result<CampaignManifest> {
 	if (!isRecord(manifest)) return failure("startup", "manifest must be an object");
 	const secretPath = secretKeyPath(manifest);
 	if (secretPath !== null) return failure("startup", `manifest contains a secret-like key at ${secretPath}`);
@@ -269,20 +273,54 @@ function validateManifest(manifest: unknown, allowNonLoopback: boolean): Result<
 	};
 }
 
+/** Reads at most the declared cap plus one sentinel byte, even if the file changes while open. */
+export async function readBoundedCampaignFile(path: string, maximumBytes: number, label: string): Promise<Result<Buffer>> {
+	let handle: Awaited<ReturnType<typeof open>>;
+	try { handle = await open(path, "r"); } catch (error) { return failure("startup", `could not read ${label}: ${(error as Error).message}`, { path }); }
+	let result: Result<Buffer>;
+	try {
+		const metadata = await handle.stat();
+		if (!metadata.isFile()) result = failure("startup", `${label} is not a regular file: ${path}`);
+		else if (metadata.size > maximumBytes) result = failure("startup", `${label} exceeds ${maximumBytes} byte limit: ${path}`);
+		else {
+			const bytes = Buffer.alloc(metadata.size + 1);
+			let offset = 0;
+			while (offset < bytes.length) {
+				const next = await handle.read(bytes, offset, bytes.length - offset, offset);
+				if (next.bytesRead === 0) break;
+				offset += next.bytesRead;
+			}
+			result = offset > metadata.size
+				? failure("startup", `${label} changed while being read within its ${maximumBytes} byte limit: ${path}`)
+				: { ok: true, value: bytes.subarray(0, offset) };
+		}
+	} catch (error) {
+		result = failure("startup", `could not read ${label}: ${(error as Error).message}`, { path });
+	}
+	try { await handle.close(); } catch (error) { return failure("startup", `could not close ${label}: ${(error as Error).message}`, { path }); }
+	return result;
+}
+
+export async function loadCampaignManifest(manifestPath: string, allowNonLoopback = false): Promise<Result<CampaignManifest>> {
+	const bytes = await readBoundedCampaignFile(manifestPath, CAMPAIGN_MANIFEST_MAX_BYTES, "manifest");
+	if (!bytes.ok) return bytes;
+	let parsed: unknown;
+	try { parsed = JSON.parse(bytes.value.toString("utf8")); } catch (error) { return failure("startup", `could not read manifest: ${(error as Error).message}`); }
+	return validateCampaignManifest(parsed, allowNonLoopback);
+}
+
 async function loadPlan(options: Pick<RunCampaignPairOptions, "manifestPath" | "pairId" | "allowNonLoopback">): Promise<Result<CampaignPlan>> {
-	let rawManifest: unknown;
-	try { rawManifest = JSON.parse(await readFile(options.manifestPath, "utf8")); } catch (error) { return failure("startup", `could not read manifest: ${(error as Error).message}`); }
-	const validated = validateManifest(rawManifest, options.allowNonLoopback === true);
+	const validated = await loadCampaignManifest(options.manifestPath, options.allowNonLoopback === true);
 	if (!validated.ok) return validated;
 	const manifest = validated.value;
 	const pair = manifest.pairs.find((candidate) => candidate.pairId === options.pairId);
 	if (!pair) return failure("startup", `unknown pair id: ${options.pairId}`);
-	let corpusBytes: Buffer;
-	let schemaBytes: Buffer;
-	try {
-		corpusBytes = await readFile(resolveManifestPath(options.manifestPath, manifest.corpus.path));
-		schemaBytes = await readFile(resolveManifestPath(options.manifestPath, manifest.decisionSchema.path));
-	} catch (error) { return failure("startup", `could not read campaign input: ${(error as Error).message}`); }
+	const corpusRead = await readBoundedCampaignFile(resolveManifestPath(options.manifestPath, manifest.corpus.path), CAMPAIGN_CORPUS_MAX_BYTES, "corpus");
+	if (!corpusRead.ok) return corpusRead;
+	const schemaRead = await readBoundedCampaignFile(resolveManifestPath(options.manifestPath, manifest.decisionSchema.path), CAMPAIGN_DECISION_SCHEMA_MAX_BYTES, "decision schema");
+	if (!schemaRead.ok) return schemaRead;
+	const corpusBytes = corpusRead.value;
+	const schemaBytes = schemaRead.value;
 	if (sha256(corpusBytes) !== manifest.corpus.sha256) return failure("startup", "corpus SHA-256 does not match manifest");
 	if (sha256(schemaBytes) !== manifest.decisionSchema.sha256) return failure("startup", "decision schema SHA-256 does not match manifest");
 	let schemaFromFile: unknown;
@@ -316,7 +354,7 @@ export async function planCampaignPair(options: Pick<RunCampaignPairOptions, "ma
 	return loadPlan(options);
 }
 
-function recordKey(value: Pick<PlannedCall, "tripleId" | "arm" | "repeat">): string {
+export function campaignRecordKey(value: Pick<PlannedCall, "tripleId" | "arm" | "repeat">): string {
 	return `${value.tripleId}|${value.arm}|${value.repeat}`;
 }
 
@@ -324,7 +362,7 @@ function recordRuntime(pair: CampaignPair): RuntimeIdentity {
 	return { repository: pair.runtime.repository, commit: pair.runtime.commit, build: pair.runtime.build, backend: pair.runtime.backend };
 }
 
-function identityDigest(plan: CampaignPlan, call: PlannedCall): string {
+export function campaignIdentityDigest(plan: CampaignPlan, call: PlannedCall): string {
 	return sha256(canonicalJson({
 		campaign: {
 			campaignId: plan.manifest.campaignId,
@@ -363,9 +401,9 @@ function isFailure(value: unknown): value is TypedFailure {
 	return exactKeys(value, ["kind", "message"]);
 }
 
-function validateExistingRecord(value: unknown, plan: CampaignPlan, call: PlannedCall): Result<void> {
+export function validateCampaignCallRecord(value: unknown, plan: CampaignPlan, call: PlannedCall): Result<CampaignCallRecord> {
 	if (!isRecord(value) || !exactKeys(value, ["campaignId", "pairId", "identityDigest", "model", "runtime", "cache", "serverConfiguration", "promptId", "tripleId", "arm", "repeat", "temperature", "seed", "timings", "tokens", "decision", "citations", "schemaValid", "answerSourceChannel", "failure"])) return failure("startup", "existing record has an incomplete or unexpected shape");
-	if (value.identityDigest !== identityDigest(plan, call)) return failure("startup", "record identity digest does not match current call");
+	if (value.identityDigest !== campaignIdentityDigest(plan, call)) return failure("startup", "record identity digest does not match current call");
 	if (value.campaignId !== plan.manifest.campaignId || value.pairId !== plan.pair.pairId || value.tripleId !== call.tripleId || value.arm !== call.arm || value.repeat !== call.repeat || value.temperature !== call.temperature || value.seed !== call.seed || value.promptId !== `${call.tripleId}|${call.arm}`) return failure("startup", "existing record conditions do not match current call");
 	if (canonicalJson(value.model) !== canonicalJson(plan.pair.model) || canonicalJson(value.runtime) !== canonicalJson(recordRuntime(plan.pair)) || canonicalJson(value.cache) !== canonicalJson(plan.pair.cache) || canonicalJson(value.serverConfiguration) !== canonicalJson(plan.pair.serverConfiguration)) return failure("startup", "existing record identity does not match current pair");
 	if (!isRecord(value.timings) || !exactKeys(value.timings, ["totalMs", "warm"]) || typeof value.timings.totalMs !== "number" || !Number.isFinite(value.timings.totalMs) || value.timings.totalMs < 0 || typeof value.timings.warm !== "boolean") return failure("startup", "existing record has invalid timings");
@@ -378,35 +416,37 @@ function validateExistingRecord(value: unknown, plan: CampaignPlan, call: Planne
 	if (value.failure === null) {
 		if (decision === null || !value.schemaValid || value.answerSourceChannel === null) return failure("startup", "existing record has inconsistent decision schema validity");
 		if (fabricated.length > 0) return failure("startup", "existing record success cites identifiers not exposed to its planned prompt");
-		return { ok: true, value: undefined };
+		return { ok: true, value: value as unknown as CampaignCallRecord };
 	}
 	if (!RECORD_FAILURE_KINDS.has(value.failure.kind)) return failure("startup", "existing record has an unsupported runner failure kind");
 	if (value.failure.kind === "fabricated-citation") {
 		if (decision === null || !value.schemaValid || value.answerSourceChannel === null) return failure("startup", "existing record has inconsistent fabricated-citation state");
 		if (fabricated.length === 0 || canonicalJson(fabricated) !== canonicalJson(value.failure.details?.fabricated)) return failure("startup", "existing record fabricated-citation details do not match citations");
-		return { ok: true, value: undefined };
+		return { ok: true, value: value as unknown as CampaignCallRecord };
 	}
 	if (decision !== null || value.schemaValid || value.citations.length !== 0) return failure("startup", "existing record has inconsistent failure decision state");
 	const channelAllowed = value.failure.kind === "schema" && value.answerSourceChannel === "content";
 	if (value.answerSourceChannel !== null && !channelAllowed) return failure("startup", "existing record has inconsistent failure response channel");
-	return { ok: true, value: undefined };
+	return { ok: true, value: value as unknown as CampaignCallRecord };
 }
 
-function readExistingKeys(recordPath: string, plan: CampaignPlan): Result<Set<string>> {
+async function readExistingKeys(recordPath: string, plan: CampaignPlan): Promise<Result<Set<string>>> {
 	if (!existsSync(recordPath)) return { ok: true, value: new Set() };
 	const keys = new Set<string>();
-	const calls = new Map(plan.calls.map((call) => [recordKey(call), call]));
+	const calls = new Map(plan.calls.map((call) => [campaignRecordKey(call), call]));
+	const bounded = await readBoundedCampaignFile(recordPath, CAMPAIGN_RECORDS_MAX_BYTES, "pair records");
+	if (!bounded.ok) return bounded;
 	try {
-		for (const [lineNumber, line] of readFileSync(recordPath, "utf8").split("\n").entries()) {
+		for (const [lineNumber, line] of bounded.value.toString("utf8").split("\n").entries()) {
 			if (line === "") continue;
 			try {
 			const record = JSON.parse(line) as Partial<CampaignCallRecord>;
 			if (typeof record.tripleId !== "string" || !ARMS.includes(record.arm as CampaignArm) || typeof record.repeat !== "number" || !Number.isInteger(record.repeat)) return failure("startup", `record line ${lineNumber + 1} does not have a valid record key`);
-			const key = recordKey({ tripleId: record.tripleId, arm: record.arm as CampaignArm, repeat: record.repeat });
+			const key = campaignRecordKey({ tripleId: record.tripleId, arm: record.arm as CampaignArm, repeat: record.repeat });
 			const call = calls.get(key);
 			if (call === undefined) return failure("startup", `existing record key is not in this pair workload: ${key}`);
 			if (keys.has(key)) return failure("startup", `duplicate record key in existing JSONL: ${key}`);
-			const valid = validateExistingRecord(record, plan, call);
+			const valid = validateCampaignCallRecord(record, plan, call);
 			if (!valid.ok) return valid;
 			keys.add(key);
 			} catch { return failure("startup", `record line ${lineNumber + 1} is not valid JSON`); }
@@ -551,7 +591,7 @@ async function executeCall(plan: CampaignPlan, call: PlannedCall, fetchImpl: typ
 		}
 	}
 	return {
-		campaignId: plan.manifest.campaignId, pairId: plan.pair.pairId, identityDigest: identityDigest(plan, call), model: plan.pair.model, runtime: recordRuntime(plan.pair), cache: plan.pair.cache, serverConfiguration: plan.pair.serverConfiguration,
+		campaignId: plan.manifest.campaignId, pairId: plan.pair.pairId, identityDigest: campaignIdentityDigest(plan, call), model: plan.pair.model, runtime: recordRuntime(plan.pair), cache: plan.pair.cache, serverConfiguration: plan.pair.serverConfiguration,
 		promptId: `${call.tripleId}|${call.arm}`, tripleId: call.tripleId, arm: call.arm, repeat: call.repeat, temperature: call.temperature, seed: call.seed,
 		timings: { totalMs: Date.now() - started, warm: true }, tokens: { input, output }, decision, citations, schemaValid, answerSourceChannel, failure: callFailure,
 	};
@@ -568,9 +608,9 @@ export async function runCampaignPair(options: RunCampaignPairOptions): Promise<
 	const lock = acquireLock(lockPath, options.processIdentityReader ?? readProcessIdentity);
 	if (!lock.ok) return lock;
 	try {
-		const existing = readExistingKeys(recordPath, plan);
+		const existing = await readExistingKeys(recordPath, plan);
 		if (!existing.ok) return existing;
-		const plannedKeys = new Set(plan.calls.map(recordKey));
+		const plannedKeys = new Set(plan.calls.map(campaignRecordKey));
 		for (const key of existing.value) {
 			if (!plannedKeys.has(key)) return failure("startup", `existing record key is not in this pair workload: ${key}`);
 		}
@@ -578,7 +618,7 @@ export async function runCampaignPair(options: RunCampaignPairOptions): Promise<
 		let skipped = 0;
 		const fetchImpl = options.fetchImpl ?? fetch;
 		for (const call of plan.calls) {
-			if (existing.value.has(recordKey(call))) { skipped += 1; continue; }
+			if (existing.value.has(campaignRecordKey(call))) { skipped += 1; continue; }
 			const record = await executeCall(plan, call, fetchImpl);
 			try { appendJsonl(recordPath, record); } catch (error) { return failure("startup", `could not append campaign record: ${(error as Error).message}`); }
 			completed += 1;
