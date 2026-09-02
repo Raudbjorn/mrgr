@@ -15,7 +15,12 @@ import {
 	type CampaignPair,
 	type CampaignPlan,
 } from "./runner.js";
-import { selectWinner, type SelectionCandidate } from "./selection.js";
+import {
+	explainSelectionTieBreak,
+	selectWinner,
+	type SelectionCandidate,
+	type SelectionTieBreakExplanation,
+} from "./selection.js";
 import { holmAdjust, pairedExactMcNemar, summarizePercentiles, type McNemarResult, type PercentileSummary } from "./statistics.js";
 import { CAMPAIGN_ARMS, type CampaignArm, type CampaignCallRecord, type Result } from "./types.js";
 
@@ -80,6 +85,32 @@ export interface ChallengerComparison {
 	readonly holmRank: number | null;
 }
 
+export type ChallengerSelectionDisposition =
+	| Readonly<{
+		pairId: string;
+		disposition: "selected";
+		rationale: Readonly<{ kind: "statistically-eligible-winner" }>;
+	}>
+	| Readonly<{
+		pairId: string;
+		disposition: "eligible-tie-break-loser";
+		rationale: Readonly<{
+			kind: "deterministic-tie-break";
+			winnerPairId: string;
+			criterion: SelectionTieBreakExplanation["criterion"];
+			winnerValue: number | string;
+			challengerValue: number | string;
+		}>;
+	}>
+	| Readonly<{
+		pairId: string;
+		disposition: "ineligible";
+		rationale: Readonly<{
+			kind: "selection-rejection";
+			reasons: readonly string[];
+		}>;
+	}>;
+
 export interface CampaignAggregate {
 	readonly formatVersion: 1;
 	readonly campaign: Readonly<{
@@ -96,6 +127,7 @@ export interface CampaignAggregate {
 		alpha: number;
 		winnerPairId: string;
 		rejections: readonly { readonly pairId: string; readonly reasons: readonly string[] }[];
+		dispositions: readonly ChallengerSelectionDisposition[];
 		unexecutedPairIds: readonly string[];
 	}>;
 	readonly stableHashSha256: string;
@@ -466,6 +498,39 @@ export async function aggregateCampaign(options: AggregateCampaignOptions): Prom
 	}
 	const selected = selectWinner({ incumbent: incumbentCandidate, challengers, alpha: SELECTION_ALPHA });
 	if (!selected.ok) return selected;
+	const rejectionByPairId = new Map(selected.value.rejections.map((rejection) => [rejection.pairId, rejection]));
+	const dispositions: ChallengerSelectionDisposition[] = [];
+	for (const challenger of challengers) {
+		const rejection = rejectionByPairId.get(challenger.pairId);
+		if (rejection !== undefined) {
+			dispositions.push({
+				pairId: challenger.pairId,
+				disposition: "ineligible",
+				rationale: { kind: "selection-rejection", reasons: rejection.reasons },
+			});
+			continue;
+		}
+		if (challenger.pairId === selected.value.winner.pairId) {
+			dispositions.push({
+				pairId: challenger.pairId,
+				disposition: "selected",
+				rationale: { kind: "statistically-eligible-winner" },
+			});
+			continue;
+		}
+		const tieBreak = explainSelectionTieBreak(selected.value.winner, challenger);
+		if (tieBreak === null) return failure(`eligible challengers cannot be distinguished by the deterministic tie-break: ${challenger.pairId}`);
+		dispositions.push({
+			pairId: challenger.pairId,
+			disposition: "eligible-tie-break-loser",
+			rationale: {
+				kind: "deterministic-tie-break",
+				winnerPairId: selected.value.winner.pairId,
+				...tieBreak,
+			},
+		});
+	}
+	dispositions.sort((left, right) => compareCodeUnits(left.pairId, right.pairId));
 	const body = {
 		formatVersion: 1 as const,
 		campaign: {
@@ -482,6 +547,7 @@ export async function aggregateCampaign(options: AggregateCampaignOptions): Prom
 			alpha: SELECTION_ALPHA,
 			winnerPairId: selected.value.winner.pairId,
 			rejections: [...selected.value.rejections].sort((left, right) => compareCodeUnits(left.pairId, right.pairId)),
+			dispositions,
 			unexecutedPairIds: pairs.filter((pair) => pair.quality.status === "unexecuted").map((pair) => pair.pairId),
 		},
 	};
@@ -500,6 +566,26 @@ export function stableAggregateJson(aggregate: CampaignAggregate): string {
 
 function formatPValue(value: number | null): string {
 	return value === null ? "n/a" : value.toPrecision(6);
+}
+
+function tieBreakCriterionLabel(criterion: SelectionTieBreakExplanation["criterion"]): string {
+	if (criterion === "correct") return "correct decisions";
+	if (criterion === "wrong") return "wrong decisions";
+	if (criterion === "halt") return "halts";
+	if (criterion === "warm-p95-latency-ms") return "warm p95 latency";
+	return "pair ID";
+}
+
+function selectionDispositionRow(disposition: ChallengerSelectionDisposition): string {
+	if (disposition.disposition === "selected") {
+		return `| ${disposition.pairId} | selected | statistically eligible; won deterministic tie-break |`;
+	}
+	if (disposition.disposition === "ineligible") {
+		return `| ${disposition.pairId} | ineligible | ${disposition.rationale.reasons.join(", ")} |`;
+	}
+	const rationale = disposition.rationale;
+	const unit = rationale.criterion === "warm-p95-latency-ms" ? " ms" : "";
+	return `| ${disposition.pairId} | eligible tie-break loser | ${tieBreakCriterionLabel(rationale.criterion)}: ${rationale.challengerValue}${unit}; selected ${rationale.winnerPairId}: ${rationale.winnerValue}${unit} |`;
 }
 
 export function renderCampaignReport(aggregate: CampaignAggregate): string {
@@ -529,12 +615,12 @@ export function renderCampaignReport(aggregate: CampaignAggregate): string {
 			"| --- | ---: | ---: | ---: | ---: |",
 			...aggregate.comparisons.map((comparison) => `| ${comparison.challengerPairId} | ${comparison.overall.challengerOnly} | ${comparison.overall.incumbentOnly} | ${formatPValue(comparison.overall.pValue)} | ${formatPValue(comparison.holmAdjustedPValue)} |`),
 		].join("\n");
-	const selectionRationale = aggregate.selection.rejections.length === 0
-		? "No measured challenger was rejected by the statistical or hard-gate criteria."
+	const selectionRationale = aggregate.selection.dispositions.length === 0
+		? "No challenger has complete quality evidence, so there is no measured challenger disposition."
 		: [
 			"| pair | disposition | rationale |",
 			"| --- | --- | --- |",
-			...aggregate.selection.rejections.map((rejection) => `| ${rejection.pairId} | retained incumbent | ${rejection.reasons.join(", ")} |`),
+			...aggregate.selection.dispositions.map(selectionDispositionRow),
 		].join("\n");
 	return [
 		`# H0 adjudicator-selection campaign: ${aggregate.campaign.campaignId}`,

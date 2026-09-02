@@ -34,13 +34,69 @@ export interface SelectionResult {
 	readonly rejections: readonly SelectionRejection[];
 }
 
+export type SelectionTieBreakCriterion = "correct" | "wrong" | "halt" | "warm-p95-latency-ms" | "pair-id";
+
+export interface SelectionTieBreakExplanation {
+	readonly criterion: SelectionTieBreakCriterion;
+	readonly winnerValue: number | string;
+	readonly challengerValue: number | string;
+}
+
+interface SelectionTieBreakMeasure {
+	readonly criterion: SelectionTieBreakCriterion;
+	readonly value: number | string;
+	readonly preferred: "higher" | "lower";
+}
+
 function isSignificant(pValue: number | null, alpha: number): boolean {
 	return pValue !== null && pValue < alpha;
 }
 
+function tieBreakMeasures(candidate: SelectionCandidate): readonly SelectionTieBreakMeasure[] {
+	return [
+		{ criterion: "correct", value: candidate.correct, preferred: "higher" },
+		{ criterion: "wrong", value: candidate.wrong, preferred: "lower" },
+		{ criterion: "halt", value: candidate.halt, preferred: "lower" },
+		{ criterion: "warm-p95-latency-ms", value: candidate.warmP95LatencyMs, preferred: "lower" },
+		{ criterion: "pair-id", value: candidate.pairId, preferred: "lower" },
+	];
+}
+
+function compareTieBreakMeasure(left: SelectionTieBreakMeasure, right: SelectionTieBreakMeasure): number {
+	const ascending = typeof left.value === "string" && typeof right.value === "string"
+		? compareCodeUnits(left.value, right.value)
+		: (left.value as number) - (right.value as number);
+	return left.preferred === "higher" ? -ascending : ascending;
+}
+
 function compareTieBreak(left: SelectionCandidate, right: SelectionCandidate): number {
-	return right.correct - left.correct || left.wrong - right.wrong || left.halt - right.halt ||
-		left.warmP95LatencyMs - right.warmP95LatencyMs || compareCodeUnits(left.pairId, right.pairId);
+	const leftMeasures = tieBreakMeasures(left);
+	const rightMeasures = tieBreakMeasures(right);
+	for (let index = 0; index < leftMeasures.length; index += 1) {
+		const comparison = compareTieBreakMeasure(leftMeasures[index]!, rightMeasures[index]!);
+		if (comparison !== 0) return comparison;
+	}
+	return 0;
+}
+
+export function explainSelectionTieBreak(
+	winner: SelectionCandidate,
+	challenger: SelectionCandidate,
+): SelectionTieBreakExplanation | null {
+	const winnerMeasures = tieBreakMeasures(winner);
+	const challengerMeasures = tieBreakMeasures(challenger);
+	for (let index = 0; index < winnerMeasures.length; index += 1) {
+		const winnerMeasure = winnerMeasures[index]!;
+		const challengerMeasure = challengerMeasures[index]!;
+		if (compareTieBreakMeasure(winnerMeasure, challengerMeasure) !== 0) {
+			return {
+				criterion: winnerMeasure.criterion,
+				winnerValue: winnerMeasure.value,
+				challengerValue: challengerMeasure.value,
+			};
+		}
+	}
+	return null;
 }
 
 function compareCodeUnits(left: string, right: string): number {

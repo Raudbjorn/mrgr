@@ -323,6 +323,40 @@ describe("adjudicator-selection campaign aggregation", () => {
 		expect(result.value.pairs.every((pair) => pair.compatibility.status !== "measured" || pair.compatibility.hardGates.passed)).toBe(true);
 	});
 
+	it("retains the exact disposition of an eligible challenger that loses the deterministic tie-break", async () => {
+		const fixture = await writeCampaignFixture();
+
+		const result = await aggregateCampaign({ campaignRoot: fixture.root });
+
+		if (!result.ok) throw new Error(result.error.message);
+		const aggregateJson = JSON.parse(stableAggregateJson(result.value)) as typeof result.value;
+		expect(aggregateJson.selection.dispositions).toEqual([
+			{
+				pairId: "challenger-a",
+				disposition: "eligible-tie-break-loser",
+				rationale: {
+					kind: "deterministic-tie-break",
+					criterion: "warm-p95-latency-ms",
+					winnerPairId: "challenger-b",
+					winnerValue: 10,
+					challengerValue: 20,
+				},
+			},
+			{
+				pairId: "challenger-b",
+				disposition: "selected",
+				rationale: { kind: "statistically-eligible-winner" },
+			},
+		]);
+		const report = renderCampaignReport(result.value);
+		expect(report).toContain(
+			"| challenger-a | eligible tie-break loser | warm p95 latency: 20 ms; selected challenger-b: 10 ms |",
+		);
+		expect(report).toContain(
+			"| challenger-b | selected | statistically eligible; won deterministic tie-break |",
+		);
+	});
+
 	it("marks a manifest-designed absent quality pair as unexecuted", async () => {
 		const fixture = await writeCampaignFixture({
 			compatibilityPairs: ["incumbent", "challenger-a"],
@@ -377,6 +411,14 @@ describe("adjudicator-selection campaign aggregation", () => {
 		const report = renderCampaignReport(result.value);
 
 		expect(result.value.selection.winnerPairId).toBe("incumbent");
+		expect(result.value.selection.dispositions).toEqual([{
+			pairId: "challenger-a",
+			disposition: "ineligible",
+			rationale: {
+				kind: "selection-rejection",
+				reasons: ["significant-arm-regression:selected"],
+			},
+		}]);
 		expect(report).toContain("significant-arm-regression:selected");
 	});
 
