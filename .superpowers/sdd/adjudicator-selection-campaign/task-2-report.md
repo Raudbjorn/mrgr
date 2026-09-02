@@ -33,3 +33,37 @@ The focused suite covers exact deterministic plans, dry-run, request body/schema
 - No live model, isolated binary, backend, or GPU server was started; fixture-server tests prove the HTTP contract, not runtime/model compatibility or latency.
 - No real campaign manifest or run data was produced, and no candidate was ranked or selected. Task 3 remains responsible for aggregation and selection.
 - O_APPEND plus the process lock provides one-process resumability; it does not make a stale lock from a killed process self-healing.
+
+## Fix round 1: resume identity and transport hardening
+
+### Delivered
+
+- Every call record now carries `identityDigest`: SHA-256 over canonical campaign stage/configuration, corpus and schema paths/digests, pair endpoint/model/runtime/cache/server configuration, and the exact triple/arm/repeat/temperature/seed conditions. Resume rebuilds the expected digest per planned call and rejects any mismatch before skipping.
+- Existing JSONL rows now require the complete exact record shape, valid key and typed response fields, matching whitelisted identity fields, valid decision schema state, nonnegative timing/token values, and the expected digest. In particular, an altered model SHA cannot be silently skipped.
+- The raw manifest is recursively scanned for secret-like keys before typed parsing. The persisted manifest/pair identity is rebuilt field-by-field, so unknown top-level, pair, model, runtime, and cache fields never reach records.
+- Corpus triples now require a lowercase 40- or 64-hex `merge_sha`.
+- HTTP bodies, including non-2xx bodies, are consumed under the same abort deadline and 1 MiB cap. An endless error body is cancelled and recorded as a typed timeout.
+- Locks now record PID plus `/proc/<pid>/stat` start ticks. A lock is removed only after the owner is proven absent or PID-recycled; a matching live PID/start identity is refused. Invalid or changing lock metadata is never stolen.
+- The runner uses `CAMPAIGN_ARMS` from the campaign contract. Tests assert all 270 exact planned conditions and literal byte-for-byte model messages for every arm.
+
+### RED/GREEN evidence
+
+| Cycle | RED | GREEN |
+|---|---|---|
+| Resume identity | After a completed compatibility run, changing the selected pair SHA returned success and skipped all rows. | The same run now returns typed startup failure `record identity digest does not match current call`; the fixture server remains at 18 calls. |
+| Stale lock | A JSON lock for non-existent PID `999999999` blocked the run. | The stale lock is recovered and all 18 calls complete. |
+| Endless 503 body | The runner immediately wrote HTTP failures without consuming the body; the assertion requiring timeout rows failed. | All 18 calls now abort while consuming the error body and record `timeout`, with no unhandled rejections. |
+
+### Fix-round verification
+
+| Command | Result |
+|---|---|
+| `pnpm typecheck` | Pass. |
+| `pnpm --filter @mrgr/core exec vitest run tests/m1a/adjudicator-selection-runner.test.ts` | Pass: 16 tests. |
+| `pnpm test` | Pass: 30 files, 336 tests. |
+| `git diff --check` | Pass. |
+
+### Not claimed for fix round 1
+
+- The PID/start-tick lock protocol is Linux `/proc` based; no cross-platform advisory-lock implementation was added because Node 22 exposes no built-in `flock` API and no native dependency was introduced.
+- Fixture servers prove request cancellation and JSONL behavior only; no isolated runtime, model, or backend was started.

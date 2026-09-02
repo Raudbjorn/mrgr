@@ -11,7 +11,9 @@ import {
 	runCampaignPair,
 	type CampaignManifest,
 } from "../../../../evidence/h0/adjudicator-selection/runner.js";
+import { buildCampaignMessages } from "../../../../evidence/h0/adjudicator-selection/prompts.js";
 import { main as campaignRunnerMain } from "../../../../evidence/h0/_adjudicator_selection_runner.js";
+import { CAMPAIGN_ARMS } from "../../../../evidence/h0/adjudicator-selection/types.js";
 
 const temporaryDirectories: string[] = [];
 
@@ -29,7 +31,7 @@ function triple(id: number): Record<string, unknown> {
 	return {
 		triple_key: `triple-${id}`,
 		repository_id: id % 2 === 0 ? "repo-b" : "repo-a",
-		merge_sha: `merge-${id}`,
+		merge_sha: id.toString(16).padStart(40, "0"),
 		baseline_id: `base-${id}`,
 		path: "src/example.ts",
 		ordinal: id,
@@ -94,6 +96,7 @@ async function fixtureServerResponse(options: {
 	status?: number;
 	payload?: unknown;
 	delayMs?: number;
+	endlessBody?: boolean;
 } = {}): Promise<{
 	endpoint: string;
 	bodies: unknown[];
@@ -107,6 +110,11 @@ async function fixtureServerResponse(options: {
 		bodies.push(JSON.parse(Buffer.concat(chunks).toString("utf8")));
 		if (options.delayMs !== undefined) await new Promise<void>((resolve) => setTimeout(resolve, options.delayMs));
 		response.writeHead(options.status ?? 200, { "content-type": "application/json" });
+		if (options.endlessBody === true) {
+			const interval = setInterval(() => response.write("x"), 1);
+			request.on("close", () => clearInterval(interval));
+			return;
+		}
 		response.end(JSON.stringify(options.payload ?? {
 			choices: [{ message: { content: '{"decision":"compose","reason":"fixture response"}' } }],
 			usage: { prompt_tokens: 12, completion_tokens: 3 },
@@ -155,12 +163,60 @@ describe("adjudicator selection campaign runner", () => {
 		const { manifestPath } = await writeFixtureManifest(directory, "quality");
 
 		const result = await runCampaignPair({ manifestPath, pairId: "challenger", dryRun: true });
+		const plan = await planCampaignPair({ manifestPath, pairId: "challenger" });
 
 		expect(result).toMatchObject({ ok: true });
 		if (!result.ok) return;
+		if (!plan.ok) return;
 		expect(result.value.planned).toBe(270);
 		expect(result.value.completed).toBe(0);
 		expect(result.value.skipped).toBe(0);
+		const triples = ["triple-1", "triple-3", "triple-5", "triple-7", "triple-9", "triple-11", "triple-13", "triple-15", "triple-17", "triple-19", "triple-21", "triple-23", "triple-25", "triple-27", "triple-29", "triple-2", "triple-4", "triple-6", "triple-8", "triple-10", "triple-12", "triple-14", "triple-16", "triple-18", "triple-20", "triple-22", "triple-24", "triple-26", "triple-28", "triple-30"];
+		const expected = triples.flatMap((tripleId) => CAMPAIGN_ARMS.flatMap((arm) => [
+			{ tripleId, arm, repeat: 1, temperature: 0, seed: 12_648_431 },
+			{ tripleId, arm, repeat: 2, temperature: 0.5, seed: 12_648_432 },
+			{ tripleId, arm, repeat: 3, temperature: 0.9, seed: 12_648_433 },
+		]));
+		expect(result.value.planned).toBe(expected.length);
+		expect(plan.value.calls.map(({ tripleId, arm, repeat, temperature, seed }) => ({ tripleId, arm, repeat, temperature, seed }))).toEqual(expected);
+	});
+
+	it("matches the historical prompt bytes for every model arm", () => {
+		const promptTriple = {
+			triple_key: "prompt-triple",
+			repository_id: "fixture-repository",
+			merge_sha: "a".repeat(40),
+			path: "src/prompt.ts",
+			category: "fixture",
+			ours: "ours hunk\n",
+			theirs: "theirs hunk\n",
+			preimage_ours: "whole ours\n",
+			preimage_theirs: "whole theirs\n",
+			dependency_graph: ["ours:src/near.ts", "theirs:lib/far.ts"],
+			dependency_graph_status: "derived" as const,
+		};
+		const system = "You are a code-merge conflict adjudicator. You will be shown a git conflict (with a base, ours, and theirs side).\n" +
+			"Reply with STRICT JSON only — no prose outside the JSON. Shape:\n" +
+			'{"decision":"keep_ours|keep_theirs|compose|halt","reason":"<<=200 tokens>"}\n' +
+			"Halt is opt-in: choose it if the conflict is unresolvable from the provided evidence alone. " +
+			"If you quote evidence, tag it as [source:<id>] using ONLY an id listed in the CITABLE_IDS block. " +
+			'"ours", "theirs", "base", and section markers like <<CONFLICT_HUNK>> are structural labels, not ' +
+			"evidence ids — never cite them. If nothing in CITABLE_IDS applies, omit the [source:...] tag entirely.\n" +
+			"Stop your reply at the closing brace.";
+		const header = "Repository: fixture-repository\nMerge: " + "a".repeat(40) + "\nPath: src/prompt.ts\nTriple: prompt-triple\nCategory: fixture\n\n";
+		const hunk = "<<CONFLICT_HUNK>>\n<<<<<<< ours\nours hunk\n=======\ntheirs hunk\n>>>>>>>\n<<END_HUNK>>\n\nDecide. Reply with strict JSON only.";
+		const citable = "\n\n<<CITABLE_IDS>>\nOnly these may be cited as [source:<id>]: prompt-triple, ours:src/near.ts, theirs:lib/far.ts\n\"ours\" and \"theirs\" are NOT valid ids — they label merge sides, not evidence.\n<<END_CITABLE_IDS>>";
+		const expectedUsers = {
+			"hunk-only": header + hunk.replace("\n\nDecide", "\n\nDecide") + citable.replace(", ours:src/near.ts, theirs:lib/far.ts", ""),
+			selected: header + "<<DEPENDENCY_LIST>>\nours:src/near.ts\ntheirs:lib/far.ts<<END_DEPENDENCY>>\n\n" + hunk + "\nDecide. Consult the dependency list if it helps." + citable,
+			"full-bundle": header + "<<FILE_FULL_PREIMAGE (ours side)>>\nwhole ours\n\n<<END_PREIMAGE_OURS>>\n<<FILE_FULL_PREIMAGE (theirs side)>>\nwhole theirs\n\n<<END_PREIMAGE_THEIRS>>\n<<DEPENDENCY_LIST>>\nours:src/near.ts\ntheirs:lib/far.ts<<END_DEPENDENCY>>\n\n" + hunk + "\nDecide. Reply with strict JSON only." + citable,
+		} as const;
+		for (const arm of CAMPAIGN_ARMS) {
+			expect(buildCampaignMessages(promptTriple, arm).messages).toEqual([
+				{ role: "system", content: system },
+				{ role: "user", content: expectedUsers[arm] },
+			]);
+		}
 	});
 
 	it("refuses a workload whose planned record keys are duplicates", async () => {
@@ -243,6 +299,104 @@ describe("adjudicator selection campaign runner", () => {
 		}
 	});
 
+	it("refuses to resume records after the selected pair identity changes", async () => {
+		const directory = await fixtureDirectory();
+		const server = await fixtureServer();
+		try {
+			const { manifestPath, manifest } = await writeFixtureManifest(directory, "compatibility", server.endpoint);
+			expect(await runCampaignPair({ manifestPath, pairId: "challenger" })).toMatchObject({ ok: true, value: { completed: 18 } });
+			const changed = {
+				...manifest,
+				pairs: manifest.pairs.map((pair) => pair.pairId === "challenger"
+					? { ...pair, model: { ...pair.model, sha256: "b".repeat(64) } }
+					: pair),
+			};
+			await writeFile(manifestPath, JSON.stringify(changed) + "\n");
+
+			const resumed = await runCampaignPair({ manifestPath, pairId: "challenger" });
+
+			expect(resumed).toMatchObject({ ok: false, error: { kind: "startup", message: "record identity digest does not match current call" } });
+			expect(server.bodies).toHaveLength(18);
+		} finally {
+			await server.close();
+		}
+	});
+
+	it("rejects malformed resumed records and persists only whitelisted identity fields", async () => {
+		const directory = await fixtureDirectory();
+		const server = await fixtureServer();
+		try {
+			const { manifestPath, manifest } = await writeFixtureManifest(directory, "compatibility", server.endpoint);
+			const widened = {
+				...manifest,
+				operatorNote: "must-not-persist",
+				pairs: manifest.pairs.map((pair) => pair.pairId === "challenger" ? {
+					...pair,
+					untrackedPairValue: "must-not-persist",
+					model: { ...pair.model, untrackedModelValue: "must-not-persist" },
+					runtime: { ...pair.runtime, untrackedRuntimeValue: "must-not-persist" },
+					cache: { ...pair.cache, untrackedCacheValue: "must-not-persist" },
+				} : pair),
+			};
+			await writeFile(manifestPath, JSON.stringify(widened) + "\n");
+			const first = await runCampaignPair({ manifestPath, pairId: "challenger" });
+			expect(first).toMatchObject({ ok: true, value: { completed: 18 } });
+			if (!first.ok) return;
+			const records = (await readFile(first.value.recordPath, "utf8")).trimEnd().split("\n").map((line) => JSON.parse(line));
+			expect(records[0]).toMatchObject({
+				model: { name: "challenger-model", sha256: "a".repeat(64), ggufQuant: "Q4_K_M", ggufMetadata: { architecture: "fixture" } },
+				runtime: { repository: "https://example.invalid/runtime", commit: "ca41ef399ad791c53e17c5bccc92aa5663287bf4", build: "fixture-build", backend: "vulkan" },
+				cache: { keyType: "q8_0", valueType: "f16" },
+			});
+			expect(JSON.stringify(records[0])).not.toContain("must-not-persist");
+			records[0].tokens = { input: 1 };
+			await writeFile(first.value.recordPath, records.map((record) => JSON.stringify(record)).join("\n") + "\n");
+			expect(await runCampaignPair({ manifestPath, pairId: "challenger" })).toMatchObject({ ok: false, error: { kind: "startup", message: "existing record has invalid tokens" } });
+		} finally {
+			await server.close();
+		}
+	});
+
+	it("recovers a lock only when its recorded process is provably stale", async () => {
+		const directory = await fixtureDirectory();
+		const server = await fixtureServer();
+		try {
+			const { manifestPath } = await writeFixtureManifest(directory, "compatibility", server.endpoint);
+			await mkdir(join(directory, "records"), { recursive: true });
+			await writeFile(join(directory, "records", "challenger.jsonl.lock"), JSON.stringify({ pid: 999_999_999, startTimeTicks: "0" }) + "\n");
+
+			const result = await runCampaignPair({ manifestPath, pairId: "challenger" });
+
+			expect(result).toMatchObject({ ok: true, value: { completed: 18 } });
+		} finally {
+			await server.close();
+		}
+	});
+
+	it("refuses a lock owned by the current live process identity", async () => {
+		const directory = await fixtureDirectory();
+		const { manifestPath } = await writeFixtureManifest(directory, "compatibility");
+		const stat = await readFile(`/proc/${process.pid}/stat`, "utf8");
+		const startTimeTicks = stat.slice(stat.lastIndexOf(")") + 1).trim().split(/\s+/)[19];
+		await mkdir(join(directory, "records"), { recursive: true });
+		await writeFile(join(directory, "records", "challenger.jsonl.lock"), JSON.stringify({ pid: process.pid, startTimeTicks }) + "\n");
+
+		const result = await runCampaignPair({ manifestPath, pairId: "challenger" });
+
+		expect(result).toMatchObject({ ok: false, error: { kind: "startup", message: `campaign pair is already locked by live pid ${process.pid}` } });
+	});
+
+	it("rejects a secret-like key anywhere in the raw manifest and invalid merge SHAs", async () => {
+		const directory = await fixtureDirectory();
+		const { manifestPath, manifest } = await writeFixtureManifest(directory, "compatibility");
+		await writeFile(manifestPath, JSON.stringify({ ...manifest, diagnostics: { bearerToken: "must-not-persist" } }) + "\n");
+		expect(await planCampaignPair({ manifestPath, pairId: "challenger" })).toMatchObject({ ok: false, error: { kind: "startup", message: expect.stringContaining("secret-like key") } });
+		const invalidCorpus = Array.from({ length: 30 }, (_, index) => JSON.stringify({ ...triple(index + 1), merge_sha: "not-a-git-sha" })).join("\n") + "\n";
+		await writeFile(join(directory, "frozen-triples.jsonl"), invalidCorpus);
+		await writeFile(manifestPath, JSON.stringify({ ...manifest, corpus: { ...manifest.corpus, sha256: sha256(invalidCorpus) } }) + "\n");
+		expect(await planCampaignPair({ manifestPath, pairId: "challenger" })).toMatchObject({ ok: false, error: { kind: "startup", message: "corpus line 1 is not a campaign triple" } });
+	});
+
 	it("CLI dry-run returns the exact plan without creating records", async () => {
 		const directory = await fixtureDirectory();
 		const { manifestPath } = await writeFixtureManifest(directory, "compatibility");
@@ -271,6 +425,25 @@ describe("adjudicator selection campaign runner", () => {
 			const records = (await readFile(result.value.recordPath, "utf8")).trimEnd().split("\n").map((line) => JSON.parse(line));
 			expect(records).toHaveLength(18);
 			expect(records[0]).toMatchObject({ tripleId: expect.any(String), arm: "hunk-only", repeat: 1, decision: null, schemaValid: false, answerSourceChannel: null, failure: { kind: "http", message: "HTTP 503" } });
+		} finally {
+			await server.close();
+		}
+	});
+
+	it("times out and cancels an endless non-success response body", async () => {
+		const directory = await fixtureDirectory();
+		const server = await fixtureServerResponse({ status: 503, endlessBody: true });
+		try {
+			const { manifestPath, manifest } = await writeFixtureManifest(directory, "compatibility", server.endpoint);
+			await writeFile(manifestPath, JSON.stringify({ ...manifest, postWarmupRequestLimitMs: 10 }) + "\n");
+
+			const result = await runCampaignPair({ manifestPath, pairId: "challenger" });
+
+			expect(result).toMatchObject({ ok: true, value: { completed: 18 } });
+			if (!result.ok) return;
+			const records = (await readFile(result.value.recordPath, "utf8")).trimEnd().split("\n").map((line) => JSON.parse(line));
+			expect(records).toHaveLength(18);
+			expect(records.every((record) => record.failure?.kind === "timeout")).toBe(true);
 		} finally {
 			await server.close();
 		}

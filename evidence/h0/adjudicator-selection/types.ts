@@ -71,6 +71,8 @@ export interface CampaignConfig {
 export interface CampaignCallRecord {
 	readonly campaignId: string;
 	readonly pairId: string;
+	/** SHA-256 of canonical campaign/pair identity and this call's conditions. */
+	readonly identityDigest: string;
 	readonly model: ModelIdentity;
 	readonly runtime: RuntimeIdentity;
 	readonly cache: CacheConfig;

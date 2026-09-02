@@ -7,14 +7,15 @@ import { validateDecision } from "./decision.js";
 import { buildCampaignMessages, type CampaignTriple } from "./prompts.js";
 import { normalizeResponse } from "./response.js";
 import { parseSourceTags } from "./source-tags.js";
-import type { CacheConfig, CampaignArm, CampaignCallRecord, ModelIdentity, Result, RuntimeIdentity, TypedFailure } from "./types.js";
+import { CAMPAIGN_ARMS, type CacheConfig, type CampaignArm, type CampaignCallRecord, type ModelIdentity, type Result, type RuntimeIdentity, type TypedFailure } from "./types.js";
 
 const SHA256 = /^[a-f0-9]{64}$/;
+const GIT_SHA = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
 const PAIR_ID = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/;
-const ARMS: readonly CampaignArm[] = ["hunk-only", "selected", "full-bundle"];
+const ARMS: readonly CampaignArm[] = CAMPAIGN_ARMS;
 const MAX_RESPONSE_BYTES = 1_048_576;
 const PINNED_RUNTIME_COMMIT = "ca41ef399ad791c53e17c5bccc92aa5663287bf4";
-const SECRET_KEY = /(?:api[-_]?key|authorization|password|secret|token)/i;
+const SECRET_KEY = /(?:api[-_]?key|authorization|password|secret|(?:access|auth|bearer|id|refresh|session)[-_]?token|(?:^|[-_])token(?:$|[-_]))/i;
 
 export interface CampaignPair {
 	readonly pairId: string;
@@ -67,6 +68,11 @@ export interface CampaignRunSummary {
 	readonly recordPath: string;
 }
 
+interface LockOwner {
+	readonly pid: number;
+	readonly startTimeTicks: string;
+}
+
 function failure(kind: TypedFailure["kind"], message: string, details?: Record<string, unknown>): Result<never> {
 	return { ok: false, error: { kind, message, ...(details === undefined ? {} : { details }) } };
 }
@@ -83,17 +89,31 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function hasSecretConfigurationKey(value: unknown): boolean {
-	if (!isRecord(value) && !Array.isArray(value)) return false;
+function secretKeyPath(value: unknown, path = "$"): string | null {
+	if (!isRecord(value) && !Array.isArray(value)) return null;
 	for (const [key, child] of Object.entries(value)) {
-		if (SECRET_KEY.test(key) || hasSecretConfigurationKey(child)) return true;
+		const childPath = Array.isArray(value) ? `${path}[${key}]` : `${path}.${key}`;
+		if (SECRET_KEY.test(key)) return childPath;
+		const nested = secretKeyPath(child, childPath);
+		if (nested !== null) return nested;
 	}
-	return false;
+	return null;
+}
+
+function cloneJson<T>(value: T): T {
+	return JSON.parse(JSON.stringify(value)) as T;
+}
+
+function canonicalJson(value: unknown): string {
+	if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+	if (isRecord(value)) return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${canonicalJson(value[key])}`).join(",")}}`;
+	return JSON.stringify(value);
 }
 
 function isCampaignTriple(value: unknown): value is CampaignTriple {
 	if (!isRecord(value)) return false;
 	return ["triple_key", "repository_id", "merge_sha", "path", "category", "ours", "theirs"].every((key) => typeof value[key] === "string") &&
+		GIT_SHA.test(value.merge_sha as string) &&
 		(value.dependency_graph === undefined || (Array.isArray(value.dependency_graph) && value.dependency_graph.every((entry) => typeof entry === "string"))) &&
 		(value.dependency_graph_status === undefined || value.dependency_graph_status === "derived" || value.dependency_graph_status === "unavailable") &&
 		(value.preimage_ours === undefined || value.preimage_ours === null || typeof value.preimage_ours === "string") &&
@@ -165,6 +185,8 @@ function sampleTriples(triples: readonly CampaignTriple[], count: number, seed: 
 
 function validateManifest(manifest: unknown, allowNonLoopback: boolean): Result<CampaignManifest> {
 	if (!isRecord(manifest)) return failure("startup", "manifest must be an object");
+	const secretPath = secretKeyPath(manifest);
+	if (secretPath !== null) return failure("startup", `manifest contains a secret-like key at ${secretPath}`);
 	const value = manifest as Partial<CampaignManifest>;
 	if (typeof value.campaignId !== "string" || value.campaignId.trim() === "") return failure("startup", "manifest campaignId is required");
 	if (value.stage !== "compatibility" && value.stage !== "quality") return failure("startup", "manifest stage must be compatibility or quality");
@@ -174,6 +196,7 @@ function validateManifest(manifest: unknown, allowNonLoopback: boolean): Result<
 	if (typeof value.postWarmupRequestLimitMs !== "number" || !Number.isFinite(value.postWarmupRequestLimitMs) || value.postWarmupRequestLimitMs <= 0) return failure("startup", "manifest postWarmupRequestLimitMs must be positive");
 	if (typeof value.incumbentPairId !== "string") return failure("startup", "manifest incumbentPairId is required");
 	if (!Array.isArray(value.pairs) || value.pairs.length === 0) return failure("startup", "manifest pairs must be a non-empty array");
+	const pairs: CampaignPair[] = [];
 	const ids = new Set<string>();
 	for (const pair of value.pairs) {
 		if (!isRecord(pair) || typeof pair.pairId !== "string" || !PAIR_ID.test(pair.pairId) || ids.has(pair.pairId)) return failure("startup", "manifest pair ids must be unique safe identifiers");
@@ -186,10 +209,41 @@ function validateManifest(manifest: unknown, allowNonLoopback: boolean): Result<
 		if (!isRecord(pair.model) || typeof pair.model.name !== "string" || pair.model.name === "" || !SHA256.test(typeof pair.model.sha256 === "string" ? pair.model.sha256 : "") || typeof pair.model.ggufQuant !== "string" || pair.model.ggufQuant === "" || !isRecord(pair.model.ggufMetadata)) return failure("startup", `pair ${pair.pairId} has incomplete model identity`);
 		if (!isRecord(pair.runtime) || typeof pair.runtime.repository !== "string" || pair.runtime.repository === "" || pair.runtime.commit !== PINNED_RUNTIME_COMMIT || typeof pair.runtime.build !== "string" || pair.runtime.build === "" || typeof pair.runtime.backend !== "string" || pair.runtime.backend === "" || pair.runtime.dirty !== false) return failure("startup", `pair ${pair.pairId} has dirty or incomplete runtime identity`);
 		if (!isRecord(pair.cache) || typeof pair.cache.keyType !== "string" || pair.cache.keyType === "" || typeof pair.cache.valueType !== "string" || pair.cache.valueType === "") return failure("startup", `pair ${pair.pairId} has incomplete cache identity`);
-		if (!isRecord(pair.serverConfiguration) || hasSecretConfigurationKey(pair.serverConfiguration)) return failure("startup", `pair ${pair.pairId} serverConfiguration must be a non-secret object`);
+		if (!isRecord(pair.serverConfiguration)) return failure("startup", `pair ${pair.pairId} serverConfiguration must be an object`);
+		pairs.push({
+			pairId: pair.pairId,
+			endpoint: pair.endpoint,
+			model: {
+				name: pair.model.name,
+				sha256: pair.model.sha256 as string,
+				ggufQuant: pair.model.ggufQuant,
+				ggufMetadata: cloneJson(pair.model.ggufMetadata),
+			},
+			runtime: {
+				repository: pair.runtime.repository,
+				commit: pair.runtime.commit,
+				build: pair.runtime.build,
+				backend: pair.runtime.backend,
+				dirty: false,
+			},
+			cache: { keyType: pair.cache.keyType, valueType: pair.cache.valueType },
+			serverConfiguration: cloneJson(pair.serverConfiguration),
+		});
 	}
 	if (!ids.has(value.incumbentPairId)) return failure("startup", "manifest incumbentPairId must identify one of its pairs");
-	return { ok: true, value: value as CampaignManifest };
+	return {
+		ok: true,
+		value: {
+			campaignId: value.campaignId,
+			stage: value.stage,
+			corpus: { path: value.corpus.path, sha256: value.corpus.sha256 },
+			decisionSchema: { path: value.decisionSchema.path, sha256: value.decisionSchema.sha256, value: cloneJson(value.decisionSchema.value) },
+			seed: value.seed as number,
+			postWarmupRequestLimitMs: value.postWarmupRequestLimitMs,
+			incumbentPairId: value.incumbentPairId,
+			pairs,
+		},
+	};
 }
 
 async function loadPlan(options: Pick<RunCampaignPairOptions, "manifestPath" | "pairId" | "allowNonLoopback">): Promise<Result<CampaignPlan>> {
@@ -243,17 +297,74 @@ function recordKey(value: Pick<PlannedCall, "tripleId" | "arm" | "repeat">): str
 	return `${value.tripleId}|${value.arm}|${value.repeat}`;
 }
 
-function readExistingKeys(recordPath: string, campaignId: string, pairId: string): Result<Set<string>> {
+function recordRuntime(pair: CampaignPair): RuntimeIdentity {
+	return { repository: pair.runtime.repository, commit: pair.runtime.commit, build: pair.runtime.build, backend: pair.runtime.backend };
+}
+
+function identityDigest(plan: CampaignPlan, call: PlannedCall): string {
+	return sha256(canonicalJson({
+		campaign: {
+			campaignId: plan.manifest.campaignId,
+			stage: plan.manifest.stage,
+			seed: plan.manifest.seed,
+			postWarmupRequestLimitMs: plan.manifest.postWarmupRequestLimitMs,
+			corpus: { path: plan.manifest.corpus.path, sha256: plan.manifest.corpus.sha256 },
+			decisionSchema: { path: plan.manifest.decisionSchema.path, sha256: plan.manifest.decisionSchema.sha256 },
+		},
+		pair: {
+			pairId: plan.pair.pairId,
+			endpoint: plan.pair.endpoint,
+			model: plan.pair.model,
+			runtime: recordRuntime(plan.pair),
+			cache: plan.pair.cache,
+			serverConfiguration: plan.pair.serverConfiguration,
+		},
+		call: { tripleId: call.tripleId, arm: call.arm, repeat: call.repeat, temperature: call.temperature, seed: call.seed },
+	}));
+}
+
+function exactKeys(value: Record<string, unknown>, keys: readonly string[]): boolean {
+	const actual = Object.keys(value).sort();
+	return actual.length === keys.length && actual.every((key, index) => key === [...keys].sort()[index]);
+}
+
+function isFailure(value: unknown): value is TypedFailure {
+	return isRecord(value) && exactKeys(value, value.details === undefined ? ["kind", "message"] : ["kind", "message", "details"]) &&
+		typeof value.kind === "string" && typeof value.message === "string" &&
+		(value.details === undefined || isRecord(value.details));
+}
+
+function validateExistingRecord(value: unknown, plan: CampaignPlan, call: PlannedCall): Result<void> {
+	if (!isRecord(value) || !exactKeys(value, ["campaignId", "pairId", "identityDigest", "model", "runtime", "cache", "serverConfiguration", "promptId", "tripleId", "arm", "repeat", "temperature", "seed", "timings", "tokens", "decision", "citations", "schemaValid", "answerSourceChannel", "failure"])) return failure("startup", "existing record has an incomplete or unexpected shape");
+	if (value.identityDigest !== identityDigest(plan, call)) return failure("startup", "record identity digest does not match current call");
+	if (value.campaignId !== plan.manifest.campaignId || value.pairId !== plan.pair.pairId || value.tripleId !== call.tripleId || value.arm !== call.arm || value.repeat !== call.repeat || value.temperature !== call.temperature || value.seed !== call.seed || value.promptId !== `${call.tripleId}|${call.arm}`) return failure("startup", "existing record conditions do not match current call");
+	if (canonicalJson(value.model) !== canonicalJson(plan.pair.model) || canonicalJson(value.runtime) !== canonicalJson(recordRuntime(plan.pair)) || canonicalJson(value.cache) !== canonicalJson(plan.pair.cache) || canonicalJson(value.serverConfiguration) !== canonicalJson(plan.pair.serverConfiguration)) return failure("startup", "existing record identity does not match current pair");
+	if (!isRecord(value.timings) || !exactKeys(value.timings, ["totalMs", "warm"]) || typeof value.timings.totalMs !== "number" || !Number.isFinite(value.timings.totalMs) || value.timings.totalMs < 0 || typeof value.timings.warm !== "boolean") return failure("startup", "existing record has invalid timings");
+	if (!isRecord(value.tokens) || !exactKeys(value.tokens, ["input", "output"]) || typeof value.tokens.input !== "number" || !Number.isFinite(value.tokens.input) || value.tokens.input < 0 || typeof value.tokens.output !== "number" || !Number.isFinite(value.tokens.output) || value.tokens.output < 0) return failure("startup", "existing record has invalid tokens");
+	if (!Array.isArray(value.citations) || !value.citations.every((citation) => typeof citation === "string") || typeof value.schemaValid !== "boolean" || (value.answerSourceChannel !== null && value.answerSourceChannel !== "content" && value.answerSourceChannel !== "reasoning_content") || (value.failure !== null && !isFailure(value.failure))) return failure("startup", "existing record has invalid response fields");
+	if (value.decision !== null) {
+		const decision = validateDecision(value.decision);
+		if (!decision.ok) return failure("startup", "existing record has invalid decision");
+	}
+	return { ok: true, value: undefined };
+}
+
+function readExistingKeys(recordPath: string, plan: CampaignPlan): Result<Set<string>> {
 	if (!existsSync(recordPath)) return { ok: true, value: new Set() };
 	const keys = new Set<string>();
+	const calls = new Map(plan.calls.map((call) => [recordKey(call), call]));
 	try {
 		for (const [lineNumber, line] of readFileSync(recordPath, "utf8").split("\n").entries()) {
 			if (line === "") continue;
 			try {
 			const record = JSON.parse(line) as Partial<CampaignCallRecord>;
-			if (record.campaignId !== campaignId || record.pairId !== pairId || typeof record.tripleId !== "string" || !ARMS.includes(record.arm as CampaignArm) || typeof record.repeat !== "number" || !Number.isInteger(record.repeat)) return failure("startup", `record line ${lineNumber + 1} does not belong to this campaign pair`);
+			if (typeof record.tripleId !== "string" || !ARMS.includes(record.arm as CampaignArm) || typeof record.repeat !== "number" || !Number.isInteger(record.repeat)) return failure("startup", `record line ${lineNumber + 1} does not have a valid record key`);
 			const key = recordKey({ tripleId: record.tripleId, arm: record.arm as CampaignArm, repeat: record.repeat });
+			const call = calls.get(key);
+			if (call === undefined) return failure("startup", `existing record key is not in this pair workload: ${key}`);
 			if (keys.has(key)) return failure("startup", `duplicate record key in existing JSONL: ${key}`);
+			const valid = validateExistingRecord(record, plan, call);
+			if (!valid.ok) return valid;
 			keys.add(key);
 			} catch { return failure("startup", `record line ${lineNumber + 1} is not valid JSON`); }
 		}
@@ -266,20 +377,70 @@ function appendJsonl(recordPath: string, record: CampaignCallRecord): void {
 	try { writeSync(fd, JSON.stringify(record) + "\n", undefined, "utf8"); } finally { closeSync(fd); }
 }
 
-async function boundedText(response: Response): Promise<Result<string>> {
+function processStartTimeTicks(pid: number): string | null {
+	try {
+		const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+		const closingParen = stat.lastIndexOf(")");
+		if (closingParen === -1) return null;
+		const startTimeTicks = stat.slice(closingParen + 1).trim().split(/\s+/)[19];
+		return startTimeTicks !== undefined && /^\d+$/.test(startTimeTicks) ? startTimeTicks : null;
+	} catch { return null; }
+}
+
+function lockOwnerFromFile(lockPath: string): LockOwner | null {
+	try {
+		const value: unknown = JSON.parse(readFileSync(lockPath, "utf8"));
+		if (!isRecord(value) || !exactKeys(value, ["pid", "startTimeTicks"]) || typeof value.pid !== "number" || !Number.isInteger(value.pid) || value.pid <= 0 || typeof value.startTimeTicks !== "string" || !/^\d+$/.test(value.startTimeTicks)) return null;
+		return { pid: value.pid, startTimeTicks: value.startTimeTicks };
+	} catch { return null; }
+}
+
+function acquireLock(lockPath: string): Result<number> {
+	const selfStartTimeTicks = processStartTimeTicks(process.pid);
+	if (selfStartTimeTicks === null) return failure("startup", "could not determine process start identity for campaign lock");
+	const owner: LockOwner = { pid: process.pid, startTimeTicks: selfStartTimeTicks };
+	for (let attempt = 0; attempt < 2; attempt += 1) {
+		try {
+			const fd = openSync(lockPath, "wx", 0o600);
+			try { writeSync(fd, JSON.stringify(owner) + "\n", undefined, "utf8"); }
+			catch (error) { closeSync(fd); unlinkSync(lockPath); return failure("startup", `could not write campaign lock: ${(error as Error).message}`); }
+			return { ok: true, value: fd };
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "EEXIST") return failure("startup", `could not acquire campaign lock: ${(error as Error).message}`);
+			const recorded = lockOwnerFromFile(lockPath);
+			if (recorded === null) return failure("startup", "campaign lock has invalid ownership metadata; refusing to steal it");
+			if (processStartTimeTicks(recorded.pid) === recorded.startTimeTicks) return failure("startup", `campaign pair is already locked by live pid ${recorded.pid}`);
+			const confirmed = lockOwnerFromFile(lockPath);
+			if (confirmed === null || confirmed.pid !== recorded.pid || confirmed.startTimeTicks !== recorded.startTimeTicks) return failure("startup", "campaign lock changed during stale-lock recovery; refusing to steal it");
+			try { unlinkSync(lockPath); } catch (unlinkError) { return failure("startup", `could not remove proven-stale campaign lock: ${(unlinkError as Error).message}`); }
+		}
+	}
+	return failure("startup", "campaign lock could not be acquired after stale-lock recovery");
+}
+
+async function boundedText(response: Response, signal: AbortSignal): Promise<Result<string>> {
 	if (response.body === null) return { ok: true, value: "" };
 	const reader = response.body.getReader();
 	const chunks: Uint8Array[] = [];
 	let length = 0;
+	const cancel = (): void => { void reader.cancel().catch(() => undefined); };
+	signal.addEventListener("abort", cancel, { once: true });
 	try {
 		for (;;) {
+			if (signal.aborted) return failure("timeout", "request timed out while consuming response body");
 			const next = await reader.read();
 			if (next.done) break;
 			length += next.value.byteLength;
 			if (length > MAX_RESPONSE_BYTES) { await reader.cancel(); return failure("response-shape", "response body exceeded 1048576 byte limit"); }
 			chunks.push(next.value);
 		}
-	} finally { reader.releaseLock(); }
+	} catch (error) {
+		if (signal.aborted) return failure("timeout", "request timed out while consuming response body");
+		return failure("response-shape", `could not consume response body: ${(error as Error).message}`);
+	} finally {
+		signal.removeEventListener("abort", cancel);
+		reader.releaseLock();
+	}
 	const merged = new Uint8Array(length);
 	let offset = 0;
 	for (const chunk of chunks) { merged.set(chunk, offset); offset += chunk.byteLength; }
@@ -302,11 +463,10 @@ async function executeCall(plan: CampaignPlan, call: PlannedCall, fetchImpl: typ
 			body: JSON.stringify({ model: plan.pair.model.name, messages: prompt.messages, max_tokens: 512, temperature: call.temperature, seed: call.seed, json_schema: plan.manifest.decisionSchema.value }),
 			signal: controller.signal,
 		});
-		if (!response.ok) raw = { transportFailure: { kind: "http", message: `HTTP ${response.status}` } };
+		const text = await boundedText(response, controller.signal);
+		if (!text.ok) raw = { transportFailure: text.error };
+		else if (!response.ok) raw = { transportFailure: { kind: "http", message: `HTTP ${response.status}` } };
 		else {
-			const text = await boundedText(response);
-			if (!text.ok) raw = { transportFailure: text.error };
-			else {
 				try {
 					const body = JSON.parse(text.value) as { choices?: Array<{ message?: { content?: unknown; reasoning_content?: unknown } }>; usage?: { prompt_tokens?: unknown; completion_tokens?: unknown } };
 					const message = body.choices?.[0]?.message;
@@ -314,7 +474,6 @@ async function executeCall(plan: CampaignPlan, call: PlannedCall, fetchImpl: typ
 					output = typeof body.usage?.completion_tokens === "number" ? body.usage.completion_tokens : 0;
 					raw = { message };
 				} catch { raw = { transportFailure: { kind: "response-shape", message: "HTTP success body was not JSON" } }; }
-			}
 		}
 	} catch (error) {
 		raw = { transportFailure: { kind: controller.signal.aborted ? "timeout" : "transport", message: controller.signal.aborted ? `request exceeded ${plan.manifest.postWarmupRequestLimitMs}ms` : (error as Error).message } };
@@ -343,7 +502,7 @@ async function executeCall(plan: CampaignPlan, call: PlannedCall, fetchImpl: typ
 		}
 	}
 	return {
-		campaignId: plan.manifest.campaignId, pairId: plan.pair.pairId, model: plan.pair.model, runtime: plan.pair.runtime, cache: plan.pair.cache, serverConfiguration: plan.pair.serverConfiguration,
+		campaignId: plan.manifest.campaignId, pairId: plan.pair.pairId, identityDigest: identityDigest(plan, call), model: plan.pair.model, runtime: recordRuntime(plan.pair), cache: plan.pair.cache, serverConfiguration: plan.pair.serverConfiguration,
 		promptId: `${call.tripleId}|${call.arm}`, tripleId: call.tripleId, arm: call.arm, repeat: call.repeat, temperature: call.temperature, seed: call.seed,
 		timings: { totalMs: Date.now() - started, warm: true }, tokens: { input, output }, decision, citations, schemaValid, answerSourceChannel, failure: callFailure,
 	};
@@ -357,10 +516,10 @@ export async function runCampaignPair(options: RunCampaignPairOptions): Promise<
 	if (options.dryRun === true) return { ok: true, value: { planned: plan.calls.length, completed: 0, skipped: 0, recordPath } };
 	try { await mkdir(dirname(recordPath), { recursive: true }); } catch (error) { return failure("startup", `could not create campaign records directory: ${(error as Error).message}`); }
 	const lockPath = `${recordPath}.lock`;
-	let lock: number;
-	try { lock = openSync(lockPath, "wx", 0o600); } catch { return failure("startup", `campaign pair is already locked: ${plan.pair.pairId}`); }
+	const lock = acquireLock(lockPath);
+	if (!lock.ok) return lock;
 	try {
-		const existing = readExistingKeys(recordPath, plan.manifest.campaignId, plan.pair.pairId);
+		const existing = readExistingKeys(recordPath, plan);
 		if (!existing.ok) return existing;
 		const plannedKeys = new Set(plan.calls.map(recordKey));
 		for (const key of existing.value) {
@@ -377,7 +536,7 @@ export async function runCampaignPair(options: RunCampaignPairOptions): Promise<
 		}
 		return { ok: true, value: { planned: plan.calls.length, completed, skipped, recordPath } };
 	} finally {
-		try { closeSync(lock!); } catch { /* Lock cleanup is best effort after the operation's result is fixed. */ }
+		try { closeSync(lock.value); } catch { /* Lock cleanup is best effort after the operation's result is fixed. */ }
 		try { unlinkSync(lockPath); } catch { /* A stale lock remains explicit rather than silently allowing a second writer. */ }
 	}
 }
