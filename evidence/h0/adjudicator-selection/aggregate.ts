@@ -4,6 +4,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { HARD_GATE_FAILURE_KINDS, evaluateHardGates, type HardGateEvaluation, type HardGateFailureKind } from "./gates.js";
+import { decodeCommittedJsonl } from "./journal.js";
 import {
 	CAMPAIGN_CORPUS_MAX_BYTES,
 	CAMPAIGN_DECISION_SCHEMA_MAX_BYTES,
@@ -311,17 +312,16 @@ async function loadStage(root: string, expectedStage: "compatibility" | "quality
 		const recordPath = join(root, expectedStage, "records", `${declaredPair.pairId}.jsonl`);
 		const bytes = await readBoundedCampaignFile(recordPath, CAMPAIGN_RECORDS_MAX_BYTES, `${expectedStage}/${declaredPair.pairId} records`, true);
 		if (!bytes.ok) return bytes;
-		const lines = bytes.value.toString("utf8").split("\n").filter((line) => line !== "");
-		if (lines.length !== planned.value.calls.length) {
-			return failure(`${expectedStage}/${declaredPair.pairId} is incomplete: expected ${planned.value.calls.length} records, found ${lines.length}`);
+		const decoded = decodeCommittedJsonl(bytes.value);
+		if (!decoded.ok) return failure(`${expectedStage}/${declaredPair.pairId} records ${decoded.error.message}`);
+		if (decoded.records.length !== planned.value.calls.length) {
+			return failure(`${expectedStage}/${declaredPair.pairId} is incomplete: expected ${planned.value.calls.length} records, found ${decoded.records.length}`);
 		}
 		const callIndex = new Map(planned.value.calls.map((call) => [`${call.tripleId}|${call.arm}|${call.repeat}`, call]));
 		const records = new Map<string, CampaignCallRecord>();
-		for (const [lineIndex, line] of lines.entries()) {
-			let parsed: unknown;
-			try { parsed = JSON.parse(line); } catch { return failure(`${expectedStage}/${declaredPair.pairId} record line ${lineIndex + 1} is not valid JSON`); }
+		for (const { lineNumber, value: parsed } of decoded.records) {
 			if (!isObject(parsed) || typeof parsed.tripleId !== "string" || !CAMPAIGN_ARMS.includes(parsed.arm as CampaignArm) || !Number.isInteger(parsed.repeat)) {
-				return failure(`record line ${lineIndex + 1} does not have a valid record key`);
+				return failure(`record line ${lineNumber} does not have a valid record key`);
 			}
 			const key = campaignRecordKey({ tripleId: parsed.tripleId, arm: parsed.arm as CampaignArm, repeat: parsed.repeat as number });
 			const call = callIndex.get(key);

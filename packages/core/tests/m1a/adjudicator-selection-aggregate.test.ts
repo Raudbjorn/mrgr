@@ -160,6 +160,33 @@ afterEach(async () => {
 });
 
 describe("adjudicator-selection campaign aggregation", () => {
+	it("rejects a valid final record that is not newline-committed", async () => {
+		const fixture = await writeCampaignFixture();
+		const path = fixture.recordPaths["compatibility/challenger-a"]!;
+		const journal = await readFile(path);
+		expect(journal.at(-1)).toBe(0x0a);
+		await writeFile(path, journal.subarray(0, journal.length - 1));
+
+		expect(await aggregateCampaign({ campaignRoot: fixture.root })).toMatchObject({
+			ok: false,
+			error: { kind: "startup", message: expect.stringContaining("not newline-terminated") },
+		});
+	});
+
+	it("rejects a blank interior journal line", async () => {
+		const fixture = await writeCampaignFixture();
+		const path = fixture.recordPaths["compatibility/challenger-a"]!;
+		const journal = await readFile(path, "utf8");
+		const firstNewline = journal.indexOf("\n");
+		expect(firstNewline).toBeGreaterThan(0);
+		await writeFile(path, `${journal.slice(0, firstNewline + 1)}\n${journal.slice(firstNewline + 1)}`);
+
+		expect(await aggregateCampaign({ campaignRoot: fixture.root })).toMatchObject({
+			ok: false,
+			error: { kind: "startup", message: expect.stringContaining("blank line 2") },
+		});
+	});
+
 	it("never authorizes quality after a complete response-shape-only compatibility run", async () => {
 		const fixture = await writeCampaignFixture();
 		const path = fixture.recordPaths["compatibility/challenger-a"]!;

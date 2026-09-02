@@ -887,6 +887,48 @@ describe("adjudicator selection campaign runner", () => {
 		} finally { await server.close(); }
 	});
 
+	it("reissues exactly the valid final JSON record whose commit newline was interrupted", async () => {
+		const directory = await fixtureDirectory();
+		const server = await fixtureServer();
+		try {
+			const { manifestPath } = await writeFixtureManifest(directory, "compatibility", server.endpoint);
+			const first = await runCampaignPair({ manifestPath, pairId: "challenger" });
+			if (!first.ok) throw new Error(first.error.message);
+			const journal = await readFile(first.value.recordPath);
+			expect(journal.at(-1)).toBe(0x0a);
+			await writeFile(first.value.recordPath, journal.subarray(0, journal.length - 1));
+			const requestsBeforeRecovery = server.bodies.length;
+
+			const recovered = await runCampaignPair({ manifestPath, pairId: "challenger" });
+
+			expect(recovered).toMatchObject({ ok: true, value: { completed: 1, skipped: 17 } });
+			expect(server.bodies).toHaveLength(requestsBeforeRecovery + 1);
+			const repaired = await readFile(first.value.recordPath, "utf8");
+			expect(repaired.endsWith("\n")).toBe(true);
+			const lines = repaired.slice(0, -1).split("\n");
+			expect(lines).toHaveLength(18);
+			expect(lines.every((line) => line !== "" && JSON.parse(line) !== null)).toBe(true);
+		} finally { await server.close(); }
+	});
+
+	it("rejects a blank interior journal line instead of treating it as resumable", async () => {
+		const directory = await fixtureDirectory();
+		const server = await fixtureServer();
+		try {
+			const { manifestPath } = await writeFixtureManifest(directory, "compatibility", server.endpoint);
+			const first = await runCampaignPair({ manifestPath, pairId: "challenger" });
+			if (!first.ok) throw new Error(first.error.message);
+			const journal = await readFile(first.value.recordPath, "utf8");
+			const firstNewline = journal.indexOf("\n");
+			await writeFile(first.value.recordPath, `${journal.slice(0, firstNewline + 1)}\n${journal.slice(firstNewline + 1)}`);
+
+			expect(await runCampaignPair({ manifestPath, pairId: "challenger" })).toMatchObject({
+				ok: false,
+				error: { kind: "startup", message: expect.stringContaining("blank line 2") },
+			});
+		} finally { await server.close(); }
+	});
+
 	it("rejects oversized canonical server configuration and a workload whose projected journal cannot fit", async () => {
 		const directory = await fixtureDirectory();
 		const fixture = await writeFixtureManifest(directory, "quality");
@@ -936,6 +978,46 @@ describe("adjudicator selection campaign runner", () => {
 			if (!plan.ok) throw new Error(plan.error.message);
 			const gate = await operatorCliModule.canonicalCompatibilityGate(plan.value);
 			expect(gate).toMatchObject({ ok: true, value: { failureCounts: { "response-shape": 18 }, hardGates: { passed: false, failures: ["response-shape"] } } });
+		} finally { await server.close(); }
+	});
+
+	it("operator compatibility authorization rejects a valid final record without its commit newline", async () => {
+		const directory = await fixtureDirectory();
+		const server = await fixtureServer();
+		try {
+			const { manifestPath } = await writeFixtureManifest(directory, "compatibility", server.endpoint);
+			const run = await runCampaignPair({ manifestPath, pairId: "challenger" });
+			if (!run.ok) throw new Error(run.error.message);
+			const records = (await readFile(run.value.recordPath, "utf8")).trimEnd().split("\n").map((line) => JSON.parse(line));
+			await writeFile(run.value.recordPath, records.map((record) => JSON.stringify({ ...record, timings: { ...record.timings, warm: true } })).join("\n"));
+			const plan = await planCampaignPair({ manifestPath, pairId: "challenger" });
+			if (!plan.ok) throw new Error(plan.error.message);
+
+			expect(await operatorCliModule.canonicalCompatibilityGate(plan.value)).toMatchObject({
+				ok: false,
+				error: { kind: "usage", message: expect.stringContaining("not newline-terminated") },
+			});
+		} finally { await server.close(); }
+	});
+
+	it("operator compatibility authorization rejects a blank interior journal line", async () => {
+		const directory = await fixtureDirectory();
+		const server = await fixtureServer();
+		try {
+			const { manifestPath } = await writeFixtureManifest(directory, "compatibility", server.endpoint);
+			const run = await runCampaignPair({ manifestPath, pairId: "challenger" });
+			if (!run.ok) throw new Error(run.error.message);
+			const records = (await readFile(run.value.recordPath, "utf8")).trimEnd().split("\n").map((line) => JSON.parse(line));
+			const committed = `${records.map((record) => JSON.stringify({ ...record, timings: { ...record.timings, warm: true } })).join("\n")}\n`;
+			const firstNewline = committed.indexOf("\n");
+			await writeFile(run.value.recordPath, `${committed.slice(0, firstNewline + 1)}\n${committed.slice(firstNewline + 1)}`);
+			const plan = await planCampaignPair({ manifestPath, pairId: "challenger" });
+			if (!plan.ok) throw new Error(plan.error.message);
+
+			expect(await operatorCliModule.canonicalCompatibilityGate(plan.value)).toMatchObject({
+				ok: false,
+				error: { kind: "usage", message: expect.stringContaining("blank line 2") },
+			});
 		} finally { await server.close(); }
 	});
 });

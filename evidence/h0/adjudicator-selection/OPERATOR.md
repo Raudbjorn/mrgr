@@ -307,7 +307,12 @@ JSONL file, one-shot warmup file, and lock are rechecked before every open,
 append, or unlink, with no-follow and exclusive-create flags where available.
 The filesystem root, protected system roots, and paths containing symbolic-link
 components are rejected; a path component replaced between lock acquisition and
-record append is revalidated and fails closed.
+record append is revalidated and fails closed. A JSONL record is committed only
+by its trailing newline. Aggregate and authorization readers reject any
+nonempty EOF fragment and every blank or malformed line. Only the runner, while
+holding the pair lock, may truncate one uncommitted EOF fragment; it fsyncs the
+file and parent directory before reissuing that exact planned call. It never
+truncates newline-terminated corruption.
 Compatibility requires the exact preflight evidence:
 
 ```bash

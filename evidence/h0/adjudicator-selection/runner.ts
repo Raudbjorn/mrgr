@@ -5,6 +5,7 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { validateDecision } from "./decision.js";
+import { decodeCommittedJsonl } from "./journal.js";
 import { validateSafeMutationPath } from "./path-safety.js";
 import { buildCampaignMessages, type CampaignTriple } from "./prompts.js";
 import { normalizeResponse } from "./response.js";
@@ -660,18 +661,18 @@ async function readExistingKeys(recordPath: string, plan: CampaignPlan, sync: (f
 			offset += count;
 		}
 		if (offset !== metadata.size || fstatSync(fd).size !== metadata.size) return failure("startup", "pair records changed while being read under its pair lock");
-		if (bytes.length > 0 && bytes[bytes.length - 1] !== 0x0a) {
-			const lastNewline = bytes.lastIndexOf(0x0a);
-			const recoveredSize = lastNewline + 1;
-			ftruncateSync(fd, recoveredSize);
+		let decoded = decodeCommittedJsonl(bytes);
+		if (!decoded.ok && decoded.error.kind === "incomplete-tail") {
+			ftruncateSync(fd, decoded.error.committedByteLength);
 			sync(fd);
-			bytes = bytes.subarray(0, recoveredSize);
+			fsyncParentDirectory(safeRecord.value);
+			bytes = bytes.subarray(0, decoded.error.committedByteLength);
+			decoded = decodeCommittedJsonl(bytes);
 		}
-		for (const [lineNumber, line] of bytes.toString("utf8").split("\n").entries()) {
-			if (line === "") continue;
-			try {
-			const record = JSON.parse(line) as Partial<CampaignCallRecord>;
-			if (typeof record.tripleId !== "string" || !ARMS.includes(record.arm as CampaignArm) || typeof record.repeat !== "number" || !Number.isInteger(record.repeat)) return failure("startup", `record line ${lineNumber + 1} does not have a valid record key`);
+		if (!decoded.ok) return failure("startup", `pair records ${decoded.error.message}`);
+		for (const entry of decoded.records) {
+			const record = entry.value as Partial<CampaignCallRecord>;
+			if (typeof record.tripleId !== "string" || !ARMS.includes(record.arm as CampaignArm) || typeof record.repeat !== "number" || !Number.isInteger(record.repeat)) return failure("startup", `record line ${entry.lineNumber} does not have a valid record key`);
 			const key = campaignRecordKey({ tripleId: record.tripleId, arm: record.arm as CampaignArm, repeat: record.repeat });
 			const call = calls.get(key);
 			if (call === undefined) return failure("startup", `existing record key is not in this pair workload: ${key}`);
@@ -679,11 +680,21 @@ async function readExistingKeys(recordPath: string, plan: CampaignPlan, sync: (f
 			const valid = validateCampaignCallRecord(record, plan, call);
 			if (!valid.ok) return valid;
 			keys.add(key);
-			} catch { return failure("startup", `record line ${lineNumber + 1} is not valid JSON`); }
 		}
 	} catch (error) { return failure("startup", `could not read existing pair records: ${(error as Error).message}`); }
 	finally { closeSync(fd); }
 	return { ok: true, value: keys };
+}
+
+function fsyncParentDirectory(path: string): void {
+	let directoryFd: number | null = null;
+	try {
+		directoryFd = openSync(dirname(path), constants.O_RDONLY | (constants.O_DIRECTORY ?? 0) | NO_FOLLOW);
+		if (!fstatSync(directoryFd).isDirectory()) throw new Error("campaign records parent is not a directory");
+		fsyncSync(directoryFd);
+	} finally {
+		if (directoryFd !== null) closeSync(directoryFd);
+	}
 }
 
 async function appendJsonl(recordPath: string, record: CampaignCallRecord, maximumRecordBytes: number, write: (fd: number, bytes: Uint8Array, offset: number, length: number) => number, sync: (fd: number) => void): Promise<Result<true>> {
@@ -705,14 +716,7 @@ async function appendJsonl(recordPath: string, record: CampaignCallRecord, maxim
 			offset += count;
 		}
 		sync(fd);
-		let directoryFd: number | null = null;
-		try {
-			directoryFd = openSync(dirname(safeRecord.value), constants.O_RDONLY | (constants.O_DIRECTORY ?? 0) | NO_FOLLOW);
-			if (!fstatSync(directoryFd).isDirectory()) throw new Error("campaign records parent is not a directory");
-			fsyncSync(directoryFd);
-		} finally {
-			if (directoryFd !== null) closeSync(directoryFd);
-		}
+		fsyncParentDirectory(safeRecord.value);
 		return { ok: true, value: true };
 	} catch (error) {
 		return failure("startup", `could not append campaign record: ${(error as Error).message}`);

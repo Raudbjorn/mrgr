@@ -19,6 +19,7 @@ import {
 } from "./adjudicator-selection/operator-cancellation.js";
 import { aggregateCampaign, stableAggregateJson, type CampaignAggregate } from "./adjudicator-selection/aggregate.js";
 import { evaluateHardGates, HARD_GATE_FAILURE_KINDS, type HardGateFailureKind } from "./adjudicator-selection/gates.js";
+import { decodeCommittedJsonl } from "./adjudicator-selection/journal.js";
 import {
 	buildRuntimeCommands,
 	evaluateWorkflowGate,
@@ -651,17 +652,16 @@ async function loadCompletePairRecords(campaignPlan: CampaignPlan): Promise<Oper
 	const recordPath = join(campaignPlan.campaignDirectory, "records", `${campaignPlan.pair.pairId}.jsonl`);
 	const bytes = await readBoundedCampaignFile(recordPath, CAMPAIGN_RECORDS_MAX_BYTES, "campaign pair records", true);
 	if (!bytes.ok) return { ok: false, error: { kind: "process", message: bytes.error.message } };
-	const lines = bytes.value.toString("utf8").split("\n").filter((line) => line !== "");
-	if (lines.length !== campaignPlan.calls.length) return usage(`pair records are incomplete: expected ${campaignPlan.calls.length}, found ${lines.length}`);
+	const decoded = decodeCommittedJsonl(bytes.value);
+	if (!decoded.ok) return usage(`campaign pair records ${decoded.error.message}`);
+	if (decoded.records.length !== campaignPlan.calls.length) return usage(`pair records are incomplete: expected ${campaignPlan.calls.length}, found ${decoded.records.length}`);
 	const calls = new Map(campaignPlan.calls.map((call) => [campaignRecordKey(call), call]));
 	const records = new Map<string, CampaignCallRecord>();
-	for (const [index, line] of lines.entries()) {
-		let parsed: unknown;
-		try { parsed = JSON.parse(line); } catch { return usage(`record line ${index + 1} is not valid JSON`); }
-		if (typeof parsed !== "object" || parsed === null || typeof (parsed as { tripleId?: unknown }).tripleId !== "string" || typeof (parsed as { arm?: unknown }).arm !== "string" || !Number.isInteger((parsed as { repeat?: unknown }).repeat)) return usage(`record line ${index + 1} has no valid call key`);
+	for (const { lineNumber, value: parsed } of decoded.records) {
+		if (typeof parsed !== "object" || parsed === null || typeof (parsed as { tripleId?: unknown }).tripleId !== "string" || typeof (parsed as { arm?: unknown }).arm !== "string" || !Number.isInteger((parsed as { repeat?: unknown }).repeat)) return usage(`record line ${lineNumber} has no valid call key`);
 		const key = `${(parsed as { tripleId: string }).tripleId}|${(parsed as { arm: string }).arm}|${(parsed as { repeat: number }).repeat}`;
 		const call = calls.get(key);
-		if (call === undefined || records.has(key)) return usage(`record line ${index + 1} is unplanned or duplicated`);
+		if (call === undefined || records.has(key)) return usage(`record line ${lineNumber} is unplanned or duplicated`);
 		const validated = validateCampaignCallRecord(parsed, campaignPlan, call);
 		if (!validated.ok) return { ok: false, error: { kind: "process", message: validated.error.message } };
 		records.set(key, validated.value);
