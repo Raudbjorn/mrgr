@@ -292,6 +292,7 @@ describe("adjudicator selection campaign runner", () => {
 		const { manifestPath, manifest } = await writeFixtureManifest(directory, "compatibility");
 		const invalidManifests: CampaignManifest[] = [
 			{ ...manifest, incumbentPairId: "absent" },
+			{ ...manifest, incumbentPairId: "skipped-incumbent", skippedPairs: [{ pairId: "skipped-incumbent", modelName: "unavailable", backend: "sycl", reason: "fixture unavailable" }] },
 			{ ...manifest, pairs: manifest.pairs.map((pair, index) => index === 0 ? { ...pair, endpoint: "http://192.0.2.1:8080" } : pair) },
 			{ ...manifest, pairs: manifest.pairs.map((pair, index) => index === 0 ? { ...pair, model: { ...pair.model, sha256: "" } } : pair) },
 			{ ...manifest, pairs: manifest.pairs.map((pair, index) => index === 0 ? { ...pair, runtime: { ...pair.runtime, dirty: true } } : pair) },

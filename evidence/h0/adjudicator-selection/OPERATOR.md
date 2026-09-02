@@ -161,6 +161,22 @@ manifests with its pair ID, model name, backend, and reason. A pair that fails
 compatibility remains a runnable compatibility row but becomes an explicit
 quality-stage skip. Never silently omit a matrix row.
 
+If no isolated backend produced `llama-gguf`, the inspection-only command can
+still preserve a bounded SHA-256 and bounded GGUF header record for skip
+adjudication:
+
+```bash
+"$TSX" "$OPERATOR" inspect-model \
+  --plan "$PLAN" \
+  --candidate gemma-4-12b \
+  --model /absolute/path/to/local-candidate.gguf \
+  --evidence-dir "$CAMPAIGN_ROOT/identity"
+```
+
+That record is explicitly marked `bounded-header-without-pinned-runtime-checker`.
+It cannot populate a runnable pair or authorize preflight; it can only support
+an exact unavailable/mismatched `skippedPairs` reason.
+
 Validate the materialized manifest with a runner dry plan before model loading:
 
 ```bash
@@ -317,7 +333,13 @@ pointing at that pair's record. A failed or absent record is rejected.
   --runner-script "$RUNNER"
 ```
 
-Run the Task 3 aggregate only after full primary quality. TurboQuant manifests
+Run the Task 3 aggregate only after full primary quality. If every one of the
+twelve matrix cells is an identical explicit skip in both stage manifests, the
+stable aggregator also accepts empty `pairs` arrays solely to emit a no-winner,
+zero-measurement report; the runner still rejects that manifest for execution.
+This all-skipped report cannot authorize TurboQuant.
+
+TurboQuant manifests
 contain only the selected winner, keep the same pair identity, set stage to
 `quality`, and change only the cache value type. `turbo4` requires the aggregate
 to prove that exact pair passed compatibility, completed primary quality, and

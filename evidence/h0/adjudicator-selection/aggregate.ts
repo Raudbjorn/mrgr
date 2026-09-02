@@ -5,6 +5,7 @@ import { dirname, join, resolve } from "node:path";
 import { HARD_GATE_FAILURE_KINDS, evaluateHardGates, type HardGateEvaluation, type HardGateFailureKind } from "./gates.js";
 import {
 	CAMPAIGN_CORPUS_MAX_BYTES,
+	CAMPAIGN_DECISION_SCHEMA_MAX_BYTES,
 	CAMPAIGN_RECORDS_MAX_BYTES,
 	campaignRecordKey,
 	loadCampaignManifest,
@@ -134,8 +135,10 @@ export interface CampaignAggregate {
 	readonly skippedPairs: readonly SkippedPairAggregate[];
 	readonly comparisons: readonly ChallengerComparison[];
 	readonly selection: Readonly<{
+		status: "selected" | "unexecuted";
 		alpha: number;
-		winnerPairId: string;
+		winnerPairId: string | null;
+		reason: string | null;
 		rejections: readonly { readonly pairId: string; readonly reasons: readonly string[] }[];
 		dispositions: readonly ChallengerSelectionDisposition[];
 		unexecutedPairIds: readonly string[];
@@ -229,11 +232,13 @@ function historicalDecisionMatch(decision: CampaignCallRecord["decision"], tripl
 	return overlap(resolution, ours) >= 1 && overlap(resolution, theirs) >= 1;
 }
 
-async function loadResolutions(manifestPath: string, manifest: CampaignManifest): Promise<Result<ReadonlyMap<string, CorpusResolution>>> {
+async function loadResolutions(manifestPath: string, manifest: CampaignManifest, required: boolean): Promise<Result<ReadonlyMap<string, CorpusResolution>>> {
 	const path = resolveManifestInput(manifestPath, manifest.corpus.path);
 	const bytes = await readBoundedCampaignFile(path, CAMPAIGN_CORPUS_MAX_BYTES, "corpus");
 	if (!bytes.ok) return bytes;
+	if (createHash("sha256").update(bytes.value).digest("hex") !== manifest.corpus.sha256) return failure("corpus SHA-256 does not match manifest");
 	const resolutions = new Map<string, CorpusResolution>();
+	if (!required) return { ok: true, value: resolutions };
 	for (const [lineIndex, line] of bytes.value.toString("utf8").split("\n").entries()) {
 		if (line === "") continue;
 		try {
@@ -254,13 +259,27 @@ async function loadResolutions(manifestPath: string, manifest: CampaignManifest)
 	return { ok: true, value: resolutions };
 }
 
+async function validateDecisionSchemaInput(manifestPath: string, manifest: CampaignManifest): Promise<Result<void>> {
+	const path = resolveManifestInput(manifestPath, manifest.decisionSchema.path);
+	const bytes = await readBoundedCampaignFile(path, CAMPAIGN_DECISION_SCHEMA_MAX_BYTES, "decision schema");
+	if (!bytes.ok) return bytes;
+	if (createHash("sha256").update(bytes.value).digest("hex") !== manifest.decisionSchema.sha256) return failure("decision schema SHA-256 does not match manifest");
+	let value: unknown;
+	try { value = JSON.parse(bytes.value.toString("utf8")); }
+	catch { return failure("decision schema is not valid JSON"); }
+	if (!equalJson(value, manifest.decisionSchema.value)) return failure("decision schema value does not match manifest");
+	return { ok: true, value: undefined };
+}
+
 async function loadStage(root: string, expectedStage: "compatibility" | "quality"): Promise<Result<LoadedStage>> {
 	const manifestPath = join(root, expectedStage, "manifest.json");
-	const manifest = await loadCampaignManifest(manifestPath, true);
+	const manifest = await loadCampaignManifest(manifestPath, true, true);
 	if (!manifest.ok) return manifest;
 	if (manifest.value.stage !== expectedStage) return failure(`${expectedStage}/manifest.json declares stage ${manifest.value.stage}`);
-	const resolutions = await loadResolutions(manifestPath, manifest.value);
+	const resolutions = await loadResolutions(manifestPath, manifest.value, manifest.value.pairs.length > 0);
 	if (!resolutions.ok) return resolutions;
+	const decisionSchema = await validateDecisionSchemaInput(manifestPath, manifest.value);
+	if (!decisionSchema.ok) return decisionSchema;
 	const pairs = new Map<string, LoadedStagePair>();
 	for (const declaredPair of manifest.value.pairs) {
 		const planned = await planCampaignPair({ manifestPath, pairId: declaredPair.pairId, allowNonLoopback: true });
@@ -490,6 +509,32 @@ export async function aggregateCampaign(options: AggregateCampaignOptions): Prom
 		quality: { status: "unexecuted", reason: pair.reason },
 	} satisfies SkippedPairAggregate)).sort((left, right) => compareCodeUnits(left.pairId, right.pairId));
 	const incumbentId = compatibility.value.manifest.incumbentPairId;
+	if (pairs.length === 0) {
+		const body = {
+			formatVersion: 1 as const,
+			campaign: {
+				campaignId: compatibility.value.manifest.campaignId,
+				incumbentPairId: incumbentId,
+				corpusSha256: compatibility.value.manifest.corpus.sha256,
+				decisionSchemaSha256: compatibility.value.manifest.decisionSchema.sha256,
+				seed: compatibility.value.manifest.seed,
+				postWarmupRequestLimitMs: compatibility.value.manifest.postWarmupRequestLimitMs,
+			},
+			pairs,
+			skippedPairs,
+			comparisons: [] as readonly ChallengerComparison[],
+			selection: {
+				status: "unexecuted" as const,
+				alpha: SELECTION_ALPHA,
+				winnerPairId: null,
+				reason: "Every matrix pair is explicitly unexecuted; no compatibility or quality measurement exists.",
+				rejections: [] as const,
+				dispositions: [] as const,
+				unexecutedPairIds: skippedPairs.map((pair) => pair.pairId),
+			},
+		};
+		return { ok: true, value: { ...body, stableHashSha256: createHash("sha256").update(canonicalJson(body)).digest("hex") } };
+	}
 	const incumbentStage = quality.value.pairs.get(incumbentId);
 	const incumbentAggregate = pairs.find((pair) => pair.pairId === incumbentId);
 	if (incumbentStage === undefined || incumbentAggregate === undefined || incumbentAggregate.quality.status !== "measured") {
@@ -580,8 +625,10 @@ export async function aggregateCampaign(options: AggregateCampaignOptions): Prom
 		skippedPairs,
 		comparisons,
 		selection: {
+			status: "selected" as const,
 			alpha: SELECTION_ALPHA,
 			winnerPairId: selected.value.winner.pairId,
+			reason: null,
 			rejections: [...selected.value.rejections].sort((left, right) => compareCodeUnits(left.pairId, right.pairId)),
 			dispositions,
 			unexecutedPairIds: pairs.filter((pair) => pair.quality.status === "unexecuted").map((pair) => pair.pairId),
@@ -659,10 +706,19 @@ export function renderCampaignReport(aggregate: CampaignAggregate): string {
 			"| --- | --- | --- |",
 			...aggregate.selection.dispositions.map(selectionDispositionRow),
 		].join("\n");
+	const selectionOutcome = aggregate.selection.status === "unexecuted"
+		? "**Selection outcome: unexecuted.**"
+		: `**Selection outcome: ${aggregate.selection.winnerPairId}.**`;
+	const selectionSummary = aggregate.selection.status === "unexecuted"
+		? aggregate.selection.reason!
+		: `Winner: **${aggregate.selection.winnerPairId}** at alpha ${aggregate.selection.alpha}.`;
+	const turboQuantSummary = aggregate.selection.status === "unexecuted"
+		? "q8_0/turbo4 and q8_0/turbo3 are unexecuted because no selected winner exists."
+		: `TurboQuant is outside this primary aggregate; only the selected winner ${aggregate.selection.winnerPairId} may proceed through full q8_0/turbo4 quality and then q8_0/turbo3.`;
 	return [
 		`# H0 adjudicator-selection campaign: ${aggregate.campaign.campaignId}`,
 		"",
-		`**Selection outcome: ${aggregate.selection.winnerPairId}.**`,
+		selectionOutcome,
 		`Stable aggregate SHA-256: \`${aggregate.stableHashSha256}\`.`,
 		"",
 		"## Measured and unexecuted evidence",
@@ -703,9 +759,13 @@ export function renderCampaignReport(aggregate: CampaignAggregate): string {
 		"",
 		"## Selection rationale",
 		"",
-		`Winner: **${aggregate.selection.winnerPairId}** at alpha ${aggregate.selection.alpha}.`,
+		selectionSummary,
 		"",
 		selectionRationale,
+		"",
+		"## TurboQuant status",
+		"",
+		turboQuantSummary,
 		"",
 		"## Historical and downstream boundaries",
 		"",

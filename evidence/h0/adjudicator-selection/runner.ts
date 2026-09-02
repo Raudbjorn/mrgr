@@ -230,7 +230,7 @@ function sampleTriples(triples: readonly CampaignTriple[], count: number, seed: 
 	return selected;
 }
 
-export function validateCampaignManifest(manifest: unknown, allowNonLoopback: boolean): Result<CampaignManifest> {
+export function validateCampaignManifest(manifest: unknown, allowNonLoopback: boolean, allowAllSkipped = false): Result<CampaignManifest> {
 	if (!isRecord(manifest)) return failure("startup", "manifest must be an object");
 	const secretPath = secretKeyPath(manifest);
 	if (secretPath !== null) return failure("startup", `manifest contains a secret-like key at ${secretPath}`);
@@ -242,7 +242,7 @@ export function validateCampaignManifest(manifest: unknown, allowNonLoopback: bo
 	if (!Number.isInteger(value.seed) || !Number.isFinite(value.seed)) return failure("startup", "manifest seed must be an integer");
 	if (typeof value.postWarmupRequestLimitMs !== "number" || !Number.isFinite(value.postWarmupRequestLimitMs) || value.postWarmupRequestLimitMs <= 0) return failure("startup", "manifest postWarmupRequestLimitMs must be positive");
 	if (typeof value.incumbentPairId !== "string") return failure("startup", "manifest incumbentPairId is required");
-	if (!Array.isArray(value.pairs) || value.pairs.length === 0) return failure("startup", "manifest pairs must be a non-empty array");
+	if (!Array.isArray(value.pairs) || (!allowAllSkipped && value.pairs.length === 0)) return failure("startup", "manifest pairs must be a non-empty array");
 	const pairs: CampaignPair[] = [];
 	const ids = new Set<string>();
 	for (const pair of value.pairs) {
@@ -277,7 +277,7 @@ export function validateCampaignManifest(manifest: unknown, allowNonLoopback: bo
 			serverConfiguration: cloneJson(pair.serverConfiguration),
 		});
 	}
-	if (!ids.has(value.incumbentPairId)) return failure("startup", "manifest incumbentPairId must identify one of its pairs");
+	const runnablePairIds = new Set(ids);
 	const skippedPairs: CampaignSkippedPair[] = [];
 	if (value.skippedPairs !== undefined) {
 		if (!Array.isArray(value.skippedPairs)) return failure("startup", "manifest skippedPairs must be an array");
@@ -289,6 +289,8 @@ export function validateCampaignManifest(manifest: unknown, allowNonLoopback: bo
 			skippedPairs.push({ pairId: skipped.pairId, modelName: skipped.modelName, backend: skipped.backend, reason: skipped.reason });
 		}
 	}
+	if (pairs.length === 0 && skippedPairs.length === 0) return failure("startup", "an all-skipped aggregation manifest must contain explicit skippedPairs");
+	if ((pairs.length > 0 && !runnablePairIds.has(value.incumbentPairId)) || (pairs.length === 0 && !ids.has(value.incumbentPairId))) return failure("startup", "manifest incumbentPairId must identify a runnable pair, except in an explicitly all-skipped aggregation manifest");
 	return {
 		ok: true,
 		value: {
@@ -333,12 +335,12 @@ export async function readBoundedCampaignFile(path: string, maximumBytes: number
 	return result;
 }
 
-export async function loadCampaignManifest(manifestPath: string, allowNonLoopback = false): Promise<Result<CampaignManifest>> {
+export async function loadCampaignManifest(manifestPath: string, allowNonLoopback = false, allowAllSkipped = false): Promise<Result<CampaignManifest>> {
 	const bytes = await readBoundedCampaignFile(manifestPath, CAMPAIGN_MANIFEST_MAX_BYTES, "manifest");
 	if (!bytes.ok) return bytes;
 	let parsed: unknown;
 	try { parsed = JSON.parse(bytes.value.toString("utf8")); } catch (error) { return failure("startup", `could not read manifest: ${(error as Error).message}`); }
-	return validateCampaignManifest(parsed, allowNonLoopback);
+	return validateCampaignManifest(parsed, allowNonLoopback, allowAllSkipped);
 }
 
 async function loadPlan(options: Pick<RunCampaignPairOptions, "manifestPath" | "pairId" | "allowNonLoopback">): Promise<Result<CampaignPlan>> {

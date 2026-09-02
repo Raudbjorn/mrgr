@@ -172,7 +172,12 @@ describe("adjudicator operator workflow", () => {
 				"-DCMAKE_C_COMPILER_LAUNCHER=",
 				"-DCMAKE_CXX_COMPILER_LAUNCHER=",
 			]));
-			if (backend === "sycl") expect(result.value.configure.args).toContain("-DGGML_SYCL_DEVICE_ARCH=acm-g10");
+			if (backend === "sycl") {
+				expect(result.value.configure.args).toContain("-DGGML_SYCL_DEVICE_ARCH=acm-g10");
+				expect(result.value.configure.args).toContain("-DMKL_DIR=/opt/intel/oneapi/mkl/latest/lib/cmake/mkl");
+				expect(result.value.configure.args).toContain("-DTBB_DIR=/opt/intel/oneapi/tbb/latest/lib/cmake/tbb");
+				expect(result.value.configure.args).toContain("-DCMAKE_CXX_FLAGS=-I/opt/intel/oneapi/mkl/latest/include");
+			}
 			expect(result.value.configure.env).toEqual(expect.objectContaining({ ONEAPI_ROOT: "/opt/intel/oneapi", CMPLR_ROOT: "/opt/intel/oneapi/compiler/latest", MKLROOT: "/opt/intel/oneapi/mkl/latest", TBBROOT: "/opt/intel/oneapi/tbb/latest", CC: "/opt/intel/oneapi/compiler/latest/bin/icx", CXX: "/opt/intel/oneapi/compiler/latest/bin/icpx" }));
 			expect(result.value.build.env).toEqual(result.value.configure.env);
 			expect(result.value.configure.args.filter((argument) => /^-DGGML_(SYCL|VULKAN|OPENVINO)=ON$/.test(argument))).toHaveLength(1);
@@ -331,7 +336,7 @@ describe("adjudicator operator workflow", () => {
 		const syclBuild = {
 			backend: "sycl" as const,
 			buildDirectory: "/tmp/build root/sycl-release-ca41ef399ad7",
-			cmakeCache: "CMAKE_BUILD_TYPE:STRING=Release\nCMAKE_C_COMPILER:FILEPATH=/opt/intel/oneapi/compiler/latest/bin/icx\nCMAKE_CXX_COMPILER:FILEPATH=/opt/intel/oneapi/compiler/latest/bin/icpx\nCMAKE_C_COMPILER_LAUNCHER:STRING=\nCMAKE_CXX_COMPILER_LAUNCHER:STRING=\nGGML_SYCL_DEVICE_ARCH:STRING=acm-g10\nGGML_SYCL:BOOL=ON\nGGML_VULKAN:BOOL=OFF\nGGML_OPENVINO:BOOL=OFF\n",
+			cmakeCache: "CMAKE_BUILD_TYPE:STRING=Release\nCMAKE_C_COMPILER:FILEPATH=/opt/intel/oneapi/compiler/latest/bin/icx\nCMAKE_CXX_COMPILER:FILEPATH=/opt/intel/oneapi/compiler/latest/bin/icpx\nCMAKE_C_COMPILER_LAUNCHER:STRING=\nCMAKE_CXX_COMPILER_LAUNCHER:STRING=\nCMAKE_CXX_FLAGS:STRING=-I/opt/intel/oneapi/mkl/latest/include\nGGML_SYCL_DEVICE_ARCH:STRING=acm-g10\nGGML_SYCL:BOOL=ON\nGGML_VULKAN:BOOL=OFF\nGGML_OPENVINO:BOOL=OFF\n",
 			buildMetadata: JSON.stringify({ source_sha: PINNED_COMMIT, build_mode: "default", sycl_device_arch: "acm-g10" }),
 			binaries: ["llama-server", "llama-cli", "llama-bench", "llama-tokenize", "llama-gguf"].map((name) => `/tmp/build root/sycl-release-ca41ef399ad7/bin/${name}`),
 			versionOutput: "llama-server build 1 (ca41ef39)",
@@ -397,7 +402,7 @@ describe("adjudicator operator workflow", () => {
 			await chmod(path, 0o700);
 			binaryRecords[name] = { path, sha256: digest(await readFile(path)) };
 		}
-		const cmakeCache = "CMAKE_BUILD_TYPE:STRING=Release\nCMAKE_C_COMPILER:FILEPATH=/opt/intel/oneapi/compiler/latest/bin/icx\nCMAKE_CXX_COMPILER:FILEPATH=/opt/intel/oneapi/compiler/latest/bin/icpx\nCMAKE_C_COMPILER_LAUNCHER:STRING=\nCMAKE_CXX_COMPILER_LAUNCHER:STRING=\nGGML_SYCL_DEVICE_ARCH:STRING=acm-g10\nGGML_SYCL:BOOL=ON\nGGML_VULKAN:BOOL=OFF\nGGML_OPENVINO:BOOL=OFF\n";
+		const cmakeCache = "CMAKE_BUILD_TYPE:STRING=Release\nCMAKE_C_COMPILER:FILEPATH=/opt/intel/oneapi/compiler/latest/bin/icx\nCMAKE_CXX_COMPILER:FILEPATH=/opt/intel/oneapi/compiler/latest/bin/icpx\nCMAKE_C_COMPILER_LAUNCHER:STRING=\nCMAKE_CXX_COMPILER_LAUNCHER:STRING=\nCMAKE_CXX_FLAGS:STRING=-I/opt/intel/oneapi/mkl/latest/include\nGGML_SYCL_DEVICE_ARCH:STRING=acm-g10\nGGML_SYCL:BOOL=ON\nGGML_VULKAN:BOOL=OFF\nGGML_OPENVINO:BOOL=OFF\n";
 		const cmakeCachePath = join(buildDirectory, "CMakeCache.txt");
 		const buildMetadataPath = join(buildDirectory, "build-metadata.json");
 		const buildMetadata = { source_sha: PINNED_COMMIT, build_mode: "default", sycl_device_arch: "acm-g10" };
@@ -503,6 +508,53 @@ describe("adjudicator operator workflow", () => {
 		expect(await readGgufMetadata(path)).toMatchObject({ ok: false, error: { kind: "process" } });
 	});
 
+	it("materializes bounded inspection evidence when no pinned GGUF checker was built", async () => {
+		const directory = await mkdtemp(join(REPO_ROOT, ".operator-model-inspection-"));
+		temporaryDirectories.push(directory);
+		const modelPath = join(directory, "qwen3-coder-30b-a3b.gguf");
+		const chunks: Buffer[] = [Buffer.from("GGUF")];
+		const u32 = (value: number): void => { const bytes = Buffer.alloc(4); bytes.writeUInt32LE(value); chunks.push(bytes); };
+		const u64 = (value: number): void => { const bytes = Buffer.alloc(8); bytes.writeBigUInt64LE(BigInt(value)); chunks.push(bytes); };
+		const string = (value: string): void => { const bytes = Buffer.from(value); u64(bytes.length); chunks.push(bytes); };
+		u32(3); u64(0); u64(3);
+		string("general.name"); u32(8); string("Qwen3-Coder-30B-A3B-Instruct");
+		string("general.architecture"); u32(8); string("qwen3moe");
+		string("general.file_type"); u32(4); u32(12);
+		await writeFile(modelPath, Buffer.concat(chunks));
+		const evidenceDirectory = join(directory, "evidence");
+		const stdout: string[] = [];
+		const stderr: string[] = [];
+
+		const exitCode = await operatorMain([
+			"inspect-model",
+			"--plan", PLAN_PATH,
+			"--candidate", "incumbent-qwen3-coder-30b-a3b",
+			"--model", modelPath,
+			"--evidence-dir", evidenceDirectory,
+		], { stdout: (line) => stdout.push(line), stderr: (line) => stderr.push(line) });
+
+		expect(exitCode, stderr.join("\n")).toBe(0);
+		const result = JSON.parse(stdout.at(-1) ?? "null") as { evidencePath: string; sha256: string; candidateIdentityMatches: boolean };
+		expect(result).toMatchObject({
+			evidencePath: join(evidenceDirectory, "model-inspection-incumbent-qwen3-coder-30b-a3b.json"),
+			sha256: digest(Buffer.concat(chunks)),
+			candidateIdentityMatches: true,
+		});
+		const evidence = JSON.parse(await readFile(result.evidencePath, "utf8")) as Record<string, unknown>;
+		expect(evidence).toMatchObject({
+			formatVersion: 1,
+			kind: "model-inspection",
+			candidateId: "incumbent-qwen3-coder-30b-a3b",
+			modelPath,
+			sizeBytes: Buffer.concat(chunks).length,
+			sha256: result.sha256,
+			ggufMetadata: { version: 3, generalName: "Qwen3-Coder-30B-A3B-Instruct", architecture: "qwen3moe", fileType: 12 },
+			candidateIdentityMatches: true,
+			verificationLevel: "bounded-header-without-pinned-runtime-checker",
+		});
+		expect(evidence.identityDigest).toMatch(/^[a-f0-9]{64}$/);
+	});
+
 	it("gates quality behind compatibility and TurboQuant behind winner selection and ordered full-quality runs", async () => {
 		const loaded = await loadOperatorPlan(PLAN_PATH);
 		if (!loaded.ok) throw new Error(loaded.error.message);
@@ -530,6 +582,25 @@ describe("adjudicator operator workflow", () => {
 
 		const timeout = await runBoundedCommand({ executable: process.execPath, args: ["-e", "setInterval(() => {}, 1000)"] }, { timeoutMs: 25, maximumOutputBytes: 1_024 });
 		expect(timeout).toMatchObject({ ok: false, error: { kind: "timeout" } });
+	});
+
+	it("preserves bounded stdout and stderr when a command exits unsuccessfully", async () => {
+		const result = await runBoundedCommand({
+			executable: process.execPath,
+			args: ["-e", "process.stdout.write('configure stdout\\n'); process.stderr.write('configure stderr\\n'); process.exit(7)"],
+		}, { timeoutMs: 2_000, maximumOutputBytes: 1_024 });
+
+		expect(result).toMatchObject({
+			ok: false,
+			error: {
+				kind: "process",
+				details: {
+					exitCode: 7,
+					stdout: "configure stdout\n",
+					stderr: "configure stderr\n",
+				},
+			},
+		});
 	});
 
 	it("rejects unsafe raw CLI paths and missing explicit oneAPI tools before starting a build", async () => {

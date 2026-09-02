@@ -455,6 +455,49 @@ describe("adjudicator-selection campaign aggregation", () => {
 		expect(result.value.comparisons).toHaveLength(0);
 	});
 
+	it("aggregates an all-skipped matrix without inventing a winner or measurements", async () => {
+		const skippedPairs = [
+			{ pairId: "incumbent", modelName: "incumbent-model", backend: "sycl", reason: "isolated runtime build timed out" },
+			{ pairId: "challenger-a", modelName: "challenger-a-model", backend: "vulkan", reason: "candidate model is unavailable" },
+		];
+		const fixture = await writeCampaignFixture({
+			compatibilityPairs: [],
+			qualityPairs: [],
+			compatibilitySkippedPairs: skippedPairs,
+			qualitySkippedPairs: skippedPairs,
+		});
+		const corpusDescriptor = JSON.stringify({ kind: "frozen-corpus-descriptor", triples: 30 }) + "\n";
+		await writeFile(join(fixture.root, "frozen-triples.jsonl"), corpusDescriptor);
+		for (const stage of ["compatibility", "quality"] as const) {
+			const manifestPath = join(fixture.root, stage, "manifest.json");
+			const manifest = JSON.parse(await readFile(manifestPath, "utf8")) as CampaignManifest;
+			await writeFile(manifestPath, JSON.stringify({ ...manifest, corpus: { ...manifest.corpus, sha256: sha256(corpusDescriptor) } }, null, 2) + "\n");
+		}
+
+		const result = await aggregateCampaign({ campaignRoot: fixture.root });
+
+		if (!result.ok) throw new Error(result.error.message);
+		expect(result.value.pairs).toEqual([]);
+		expect(result.value.skippedPairs).toHaveLength(2);
+		expect(result.value.comparisons).toEqual([]);
+		expect(result.value.selection).toMatchObject({
+			status: "unexecuted",
+			winnerPairId: null,
+			reason: "Every matrix pair is explicitly unexecuted; no compatibility or quality measurement exists.",
+			unexecutedPairIds: ["challenger-a", "incumbent"],
+		});
+		const report = renderCampaignReport(result.value);
+		expect(report).toContain("**Selection outcome: unexecuted.**");
+		expect(report).toContain("Every matrix pair is explicitly unexecuted");
+		expect(report).toContain("q8_0/turbo4 and q8_0/turbo3 are unexecuted because no selected winner exists.");
+		expect(report).not.toContain("Winner: **null**");
+		await writeFile(join(fixture.root, "frozen-triples.jsonl"), `${corpusDescriptor}changed\n`);
+		expect(await aggregateCampaign({ campaignRoot: fixture.root })).toMatchObject({
+			ok: false,
+			error: { kind: "startup", message: "corpus SHA-256 does not match manifest" },
+		});
+	});
+
 	it("renders byte-identical stable JSON and Markdown without volatile timestamps", async () => {
 		const fixture = await writeCampaignFixture();
 		const first = await aggregateCampaign({ campaignRoot: fixture.root });

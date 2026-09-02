@@ -58,6 +58,7 @@ const MAX_COMMAND_OUTPUT_BYTES = 4_194_304;
 const MAX_EVIDENCE_BYTES = 16_777_216;
 const MAX_MODEL_BYTES = 68_719_476_736;
 const MAX_RUNTIME_BINARY_BYTES = 1_073_741_824;
+const MODEL_FILE_TYPES: Readonly<Record<string, number>> = { "incumbent-qwen3-coder-30b-a3b": 12, "gpt-oss-20b": 15, "gemma-4-12b": 15, "qwen3-14b-official": 15 };
 
 export interface CliIo {
 	readonly stdout: (line: string) => void;
@@ -629,8 +630,7 @@ async function commandVerifyModel(parsed: ParsedArguments): Promise<OperatorResu
 	if (!metadata.ok) return metadata;
 	const checker = await runBoundedCommand({ executable: ggufBinary, args: [model, "r", "n"] }, { timeoutMs: PREFLIGHT_OPERATION_TIMEOUT_MS, maximumOutputBytes: MAX_COMMAND_OUTPUT_BYTES });
 	if (!checker.ok) return checker;
-	const quantFileTypes: Readonly<Record<string, number>> = { "incumbent-qwen3-coder-30b-a3b": 13, "gpt-oss-20b": 15, "gemma-4-12b": 15, "qwen3-14b-official": 15 };
-	const expectedFileType = quantFileTypes[candidate.value];
+	const expectedFileType = MODEL_FILE_TYPES[candidate.value];
 	if (expectedFileType === undefined || metadata.value.fileType !== expectedFileType) return usage(`GGUF general.file_type ${metadata.value.fileType} does not match candidate ${candidate.value}`);
 	const candidateIdentity = plan.value.candidates.find((entry) => entry.candidateId === candidate.value);
 	if (candidateIdentity === undefined) return usage(`unknown candidate id: ${candidate.value}`);
@@ -653,6 +653,52 @@ async function commandVerifyModel(parsed: ParsedArguments): Promise<OperatorResu
 	const evidencePath = join(safeEvidence.value, `model-${candidate.value}.json`);
 	await atomicWriteJson(evidencePath, record);
 	return { ok: true, value: { evidencePath, sha256: actualSha.value, identityDigest: record.identityDigest } };
+}
+
+async function commandInspectModel(parsed: ParsedArguments): Promise<OperatorResult<unknown>> {
+	const plan = await loadPlanOption(parsed);
+	const candidate = required(parsed, "--candidate");
+	const modelRaw = required(parsed, "--model");
+	const evidenceDirectory = required(parsed, "--evidence-dir");
+	if (!plan.ok) return plan;
+	if (!candidate.ok) return candidate;
+	if (!modelRaw.ok) return modelRaw;
+	if (!evidenceDirectory.ok) return evidenceDirectory;
+	const candidateIdentity = plan.value.candidates.find((entry) => entry.candidateId === candidate.value);
+	if (candidateIdentity === undefined) return usage(`unknown candidate id: ${candidate.value}`);
+	if (!isAbsolute(modelRaw.value)) return usage("model path must be absolute");
+	const safeEvidence = await validateSafeDestinationPath(evidenceDirectory.value, "evidence directory");
+	if (!safeEvidence.ok) return safeEvidence;
+	const actualSha = await sha256File(modelRaw.value, "model", MAX_MODEL_BYTES);
+	if (!actualSha.ok) return actualSha;
+	const metadata = await readGgufMetadata(modelRaw.value);
+	if (!metadata.ok) return metadata;
+	let modelStat: Awaited<ReturnType<typeof stat>>;
+	try { modelStat = await stat(modelRaw.value); }
+	catch (error) { return usage(`could not stat model after inspection: ${(error as Error).message}`); }
+	if (!modelStat.isFile() || modelStat.size < 1 || modelStat.size > MAX_MODEL_BYTES) return usage(`model must remain a regular file from 1 to ${MAX_MODEL_BYTES} bytes`);
+	const expectedFileType = MODEL_FILE_TYPES[candidate.value];
+	const metadataOutput = `general.name = ${metadata.value.generalName}\ngeneral.architecture = ${metadata.value.architecture}\ngeneral.file_type = ${expectedFileType === metadata.value.fileType ? candidateIdentity.ggufQuant : `UNKNOWN_FILE_TYPE_${metadata.value.fileType}`}\n`;
+	const checked = expectedFileType === metadata.value.fileType
+		? validateModelEvidence(plan.value, { candidateId: candidate.value, expectedSha256: actualSha.value, actualSha256: actualSha.value, metadataOutput })
+		: usage(`GGUF general.file_type ${metadata.value.fileType} does not match candidate ${candidate.value}`);
+	const recordBody = {
+		formatVersion: 1,
+		kind: "model-inspection",
+		candidateId: candidate.value,
+		modelPath: modelRaw.value,
+		sizeBytes: modelStat.size,
+		sha256: actualSha.value,
+		ggufMetadata: metadata.value,
+		expected: { modelName: candidateIdentity.modelName, ggufQuant: candidateIdentity.ggufQuant, fileType: expectedFileType },
+		candidateIdentityMatches: checked.ok,
+		identityMismatchReason: checked.ok ? null : checked.error.message,
+		verificationLevel: "bounded-header-without-pinned-runtime-checker",
+	};
+	const record = { ...recordBody, identityDigest: createHash("sha256").update(canonicalJson(recordBody)).digest("hex") };
+	const evidencePath = join(safeEvidence.value, `model-inspection-${candidate.value}.json`);
+	await atomicWriteJson(evidencePath, record);
+	return { ok: true, value: { evidencePath, sha256: actualSha.value, candidateIdentityMatches: checked.ok, identityDigest: record.identityDigest } };
 }
 
 interface ManagedProcess {
@@ -1320,6 +1366,7 @@ export async function main(args: readonly string[], io: CliIo = systemIo): Promi
 			else if (parsed.value.command === "build-runtime") result = await commandBuildRuntime(parsed.value, io);
 			else if (parsed.value.command === "verify-runtime") result = await commandVerifyRuntime(parsed.value);
 			else if (parsed.value.command === "verify-model") result = await commandVerifyModel(parsed.value);
+			else if (parsed.value.command === "inspect-model") result = await commandInspectModel(parsed.value);
 			else if (parsed.value.command === "preflight") result = await commandPreflight(parsed.value, io);
 			else if (parsed.value.command === "compatibility-gate") result = await commandCompatibilityGate(parsed.value);
 			else if (parsed.value.command === "stage-completion") result = await commandStageCompletion(parsed.value);

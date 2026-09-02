@@ -342,6 +342,11 @@ export function buildRuntimeCommands(plan: OperatorPlan, options: {
 					"-DCMAKE_BUILD_TYPE=Release",
 					"-DBUILD_SHARED_LIBS=ON",
 					...(options.cCompiler === undefined ? [] : [`-DCMAKE_C_COMPILER=${options.cCompiler}`, `-DCMAKE_CXX_COMPILER=${options.cxxCompiler}`, "-DCMAKE_C_COMPILER_LAUNCHER=", "-DCMAKE_CXX_COMPILER_LAUNCHER="]),
+					...(options.backend === "sycl" ? [
+						`-DMKL_DIR=${join(options.oneapiRoot!, "mkl", "latest", "lib", "cmake", "mkl")}`,
+						`-DTBB_DIR=${join(options.oneapiRoot!, "tbb", "latest", "lib", "cmake", "tbb")}`,
+						`-DCMAKE_CXX_FLAGS=-I${join(options.oneapiRoot!, "mkl", "latest", "include")}`,
+					] : []),
 					`-DGGML_SYCL=${enabled.sycl}`,
 					`-DGGML_VULKAN=${enabled.vulkan}`,
 					`-DGGML_OPENVINO=${enabled.openvino}`,
@@ -505,7 +510,7 @@ export function validateRuntimeBuildEvidence(plan: OperatorPlan, evidence: {
 		`GGML_OPENVINO:BOOL=${expectedFlags.openvino}`,
 	];
 	if (evidence.backend === "sycl") {
-		requiredCacheLines.push("CMAKE_C_COMPILER_LAUNCHER:STRING=", "CMAKE_CXX_COMPILER_LAUNCHER:STRING=", "GGML_SYCL_DEVICE_ARCH:STRING=acm-g10");
+		requiredCacheLines.push("CMAKE_C_COMPILER_LAUNCHER:STRING=", "CMAKE_CXX_COMPILER_LAUNCHER:STRING=", "CMAKE_CXX_FLAGS:STRING=-I/opt/intel/oneapi/mkl/latest/include", "GGML_SYCL_DEVICE_ARCH:STRING=acm-g10");
 		if (!/^CMAKE_C_COMPILER:FILEPATH=.*\/icx$/m.test(evidence.cmakeCache) || !/^CMAKE_CXX_COMPILER:FILEPATH=.*\/icpx$/m.test(evidence.cmakeCache)) return failure("process", "SYCL CMake cache does not prove explicit icx/icpx compilers");
 	}
 	if (!requiredCacheLines.every((line) => evidence.cmakeCache.split(/\r?\n/).includes(line))) return failure("process", "CMake cache does not prove an isolated Release build with exactly one requested backend");
@@ -753,7 +758,7 @@ export async function runBoundedCommand(spec: CommandSpec, limits: { readonly ti
 				if (outputExceeded) return finish(failure("output-limit", `command output exceeded ${limits.maximumOutputBytes} bytes`, { executable: spec.executable }));
 				const exitCode = leaderExitCode ?? (leaderSignal === null ? 1 : 128);
 				const value = { exitCode, stdout: Buffer.concat(stdout).toString("utf8"), stderr: Buffer.concat(stderr).toString("utf8") };
-				return exitCode === 0 ? finish({ ok: true, value }) : finish(failure("process", `command exited with status ${exitCode}`, { executable: spec.executable, exitCode }));
+				return exitCode === 0 ? finish({ ok: true, value }) : finish(failure("process", `command exited with status ${exitCode}`, { executable: spec.executable, ...value }));
 			});
 		};
 		const onAbort = (): void => {
