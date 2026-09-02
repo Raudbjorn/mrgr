@@ -6,6 +6,7 @@ export const HARD_GATE_FAILURE_KINDS = [
 	"ambiguous-channel",
 	"schema",
 	"fabricated-citation",
+	"response-shape",
 ] as const;
 
 export type HardGateFailureKind = typeof HARD_GATE_FAILURE_KINDS[number];

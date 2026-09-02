@@ -309,7 +309,7 @@ async function loadStage(root: string, expectedStage: "compatibility" | "quality
 		const planned = await planCampaignPair({ manifestPath, pairId: declaredPair.pairId, allowNonLoopback: true });
 		if (!planned.ok) return planned;
 		const recordPath = join(root, expectedStage, "records", `${declaredPair.pairId}.jsonl`);
-		const bytes = await readBoundedCampaignFile(recordPath, CAMPAIGN_RECORDS_MAX_BYTES, `${expectedStage}/${declaredPair.pairId} records`);
+		const bytes = await readBoundedCampaignFile(recordPath, CAMPAIGN_RECORDS_MAX_BYTES, `${expectedStage}/${declaredPair.pairId} records`, true);
 		if (!bytes.ok) return bytes;
 		const lines = bytes.value.toString("utf8").split("\n").filter((line) => line !== "");
 		if (lines.length !== planned.value.calls.length) {
@@ -594,7 +594,13 @@ export async function aggregateCampaign(options: AggregateCampaignOptions): Prom
 
 	const incumbentSelf = pairedComparison(incumbentStage, incumbentStage);
 	if (!incumbentSelf.ok) return incumbentSelf;
-	const incumbentCandidate = candidateFromPair(incumbentAggregate, { overall: incumbentSelf.value, arms: [] });
+	const incumbentSelfArms: ArmPairedComparison[] = [];
+	for (const arm of CAMPAIGN_ARMS) {
+		const compared = pairedComparison(incumbentStage, incumbentStage, arm);
+		if (!compared.ok) return compared;
+		incumbentSelfArms.push({ arm, ...compared.value });
+	}
+	const incumbentCandidate = candidateFromPair(incumbentAggregate, { overall: incumbentSelf.value, arms: incumbentSelfArms });
 	if (incumbentCandidate === null) return failure("incumbent selection inputs are incomplete");
 	const challengers: SelectionCandidate[] = [];
 	for (const comparison of rawComparisons) {

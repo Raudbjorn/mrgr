@@ -128,19 +128,24 @@ function isNonNegativeFiniteNumber(value: unknown): value is number {
 	return typeof value === "number" && Number.isFinite(value) && value >= 0;
 }
 
+function isNonNegativeInteger(value: unknown): value is number {
+	return isNonNegativeFiniteNumber(value) && Number.isInteger(value);
+}
+
 function isDirectionalComparison(value: unknown): value is DirectionalComparison {
-	return isObject(value) && isNonNegativeFiniteNumber(value.challengerOnly) &&
-		isNonNegativeFiniteNumber(value.incumbentOnly) && isValidPValue(value.pValue);
+	return isObject(value) && isNonNegativeInteger(value.challengerOnly) &&
+		isNonNegativeInteger(value.incumbentOnly) && isValidPValue(value.pValue);
 }
 
 function isSelectionCandidate(value: unknown): value is SelectionCandidate {
 	if (!isObject(value) || typeof value.pairId !== "string" ||
-		![value.correct, value.wrong, value.halt, value.warmP95LatencyMs].every(isNonNegativeFiniteNumber) ||
+		![value.correct, value.wrong, value.halt].every(isNonNegativeInteger) || !isNonNegativeFiniteNumber(value.warmP95LatencyMs) ||
 		!isDirectionalComparison(value.overall) || !isDenseArray(value.arms) || !isObject(value.hardGates) ||
 		typeof value.hardGates.passed !== "boolean" || !isDenseArray(value.hardGates.failures) ||
 		!value.hardGates.failures.every((failure) => typeof failure === "string") ||
 		!isNonNegativeFiniteNumber(value.hardGates.requestLimitMs)) return false;
-	return value.arms.every((arm) => isObject(arm) && CAMPAIGN_ARMS.includes(arm.arm as CampaignArm) && isDirectionalComparison(arm));
+	if (value.arms.length !== CAMPAIGN_ARMS.length || !value.arms.every((arm) => isObject(arm) && CAMPAIGN_ARMS.includes(arm.arm as CampaignArm) && isDirectionalComparison(arm))) return false;
+	return new Set(value.arms.map((arm) => (arm as ArmComparison).arm)).size === CAMPAIGN_ARMS.length;
 }
 
 /**

@@ -1,5 +1,5 @@
 import { createHash, timingSafeEqual } from "node:crypto";
-import { constants, existsSync, fstatSync, openSync, readFileSync, unlinkSync, writeSync, closeSync } from "node:fs";
+import { constants, existsSync, fsyncSync, fstatSync, ftruncateSync, openSync, readFileSync, readSync, unlinkSync, writeSync, closeSync } from "node:fs";
 import { mkdir, open } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -21,11 +21,18 @@ export const CAMPAIGN_MANIFEST_MAX_BYTES = 1_048_576;
 export const CAMPAIGN_DECISION_SCHEMA_MAX_BYTES = 1_048_576;
 export const CAMPAIGN_CORPUS_MAX_BYTES = 134_217_728;
 export const CAMPAIGN_RECORDS_MAX_BYTES = 33_554_432;
+export const CAMPAIGN_SERVER_CONFIGURATION_MAX_BYTES = 65_536;
+const CAMPAIGN_RECORD_DYNAMIC_MAX_BYTES = 16_384;
 export const CAMPAIGN_WARMUP_EVIDENCE_MAX_BYTES = 65_536;
 export const PINNED_RUNTIME_REPOSITORY = "https://github.com/Raudbjorn/ggml-llama.cpp";
 export const PINNED_RUNTIME_COMMIT = "ca41ef399ad791c53e17c5bccc92aa5663287bf4";
 const CHECKED_IN_CAMPAIGN_PLAN_PATH = fileURLToPath(new URL("./campaign-plan.json", import.meta.url));
 const CHECKED_IN_CAMPAIGN_PLAN_SHA256 = "483df37d669cd53074fce1d9cd0ddda4af16a6bc280f3466d56547de21623df7";
+const FROZEN_TRIPLE_FILES = [
+	{ repoId: "stedolan/jq", name: "triples-jq-diff3.jsonl", sha256: "fa7d989adf5fe357cea27f95d405e59560d2fc4bfe8dbc3ad0af6b6ae0438c9c" },
+	{ repoId: "cli/cli", name: "triples-cli-diff3.jsonl", sha256: "deb3431c4f580d759ff4ada010adc7d73b41fb0bf818f8afa7fd543da5973ae6" },
+	{ repoId: "redis/redis", name: "triples-redis-diff3.jsonl", sha256: "cc961def85d7c0ac46e097292c31b9f3ce7721e1fb1958a5901a2291b8cfafbb" },
+] as const;
 const EXACT_ALL_SKIPPED_MATRIX = [
 	["incumbent-qwen3-coder-30b-a3b-sycl", "Qwen3-Coder-30B-A3B-Instruct-UD-Q3_K_XL", "sycl"],
 	["incumbent-qwen3-coder-30b-a3b-vulkan", "Qwen3-Coder-30B-A3B-Instruct-UD-Q3_K_XL", "vulkan"],
@@ -114,6 +121,9 @@ export interface RunCampaignPairOptions {
 	readonly processIdentityReader?: ProcessIdentityReader;
 	/** One-shot operator evidence that the exact server/pair was warmed. */
 	readonly warmupEvidencePath?: string;
+	/** Test seams for proving complete append and durability behavior. */
+	readonly recordWriteSync?: (fd: number, bytes: Uint8Array, offset: number, length: number) => number;
+	readonly recordFsyncSync?: (fd: number) => void;
 }
 
 export interface CampaignRunSummary {
@@ -280,6 +290,7 @@ export function validateCampaignManifest(manifest: unknown, allowNonLoopback: bo
 		if (!isRecord(pair.runtime) || pair.runtime.repository !== PINNED_RUNTIME_REPOSITORY || pair.runtime.commit !== PINNED_RUNTIME_COMMIT || typeof pair.runtime.build !== "string" || pair.runtime.build === "" || typeof pair.runtime.backend !== "string" || pair.runtime.backend === "" || pair.runtime.dirty !== false) return failure("startup", `pair ${pair.pairId} has dirty, unpinned, or incomplete runtime identity`);
 		if (!isRecord(pair.cache) || typeof pair.cache.keyType !== "string" || pair.cache.keyType === "" || typeof pair.cache.valueType !== "string" || pair.cache.valueType === "") return failure("startup", `pair ${pair.pairId} has incomplete cache identity`);
 		if (!isRecord(pair.serverConfiguration)) return failure("startup", `pair ${pair.pairId} serverConfiguration must be an object`);
+		if (Buffer.byteLength(canonicalJson(pair.serverConfiguration), "utf8") > CAMPAIGN_SERVER_CONFIGURATION_MAX_BYTES) return failure("startup", `pair ${pair.pairId} serverConfiguration exceeds the ${CAMPAIGN_SERVER_CONFIGURATION_MAX_BYTES} byte canonical limit`);
 		pairs.push({
 			pairId: pair.pairId,
 			endpoint: pair.endpoint,
@@ -402,18 +413,11 @@ async function loadPlan(options: Pick<RunCampaignPairOptions, "manifestPath" | "
 	let schemaFromFile: unknown;
 	try { schemaFromFile = JSON.parse(schemaBytes.toString("utf8")); } catch { return failure("startup", "decision schema is not valid JSON"); }
 	if (JSON.stringify(schemaFromFile) !== JSON.stringify(manifest.decisionSchema.value)) return failure("startup", "decision schema value does not match manifest");
-	const triples: CampaignTriple[] = [];
-	for (const [lineNumber, line] of corpusBytes.toString("utf8").split("\n").entries()) {
-		if (line === "") continue;
-		try {
-			const parsed: unknown = JSON.parse(line);
-			if (!isCampaignTriple(parsed)) return failure("startup", `corpus line ${lineNumber + 1} is not a campaign triple`);
-			triples.push(parsed);
-		} catch { return failure("startup", `corpus line ${lineNumber + 1} is not valid JSON`); }
-	}
+	const triples = await loadCampaignTriples(resolveManifestPath(options.manifestPath, manifest.corpus.path), corpusBytes);
+	if (!triples.ok) return triples;
 	const tripleCount = manifest.stage === "compatibility" ? 6 : 30;
-	const sampled = sampleTriples(triples, tripleCount, manifest.seed);
-	if (sampled.length !== tripleCount) return failure("startup", `campaign needs ${tripleCount} triples but corpus has ${triples.length}`);
+	const sampled = sampleTriples(triples.value, tripleCount, manifest.seed);
+	if (sampled.length !== tripleCount) return failure("startup", `campaign needs ${tripleCount} triples but corpus has ${triples.value.length}`);
 	const repeats = manifest.stage === "compatibility" ? [{ repeat: 1, temperature: 0 }] : [{ repeat: 1, temperature: 0 }, { repeat: 2, temperature: 0.5 }, { repeat: 3, temperature: 0.9 }];
 	const calls: PlannedCall[] = [];
 	for (const triple of sampled) for (const arm of ARMS) for (const repeat of repeats) calls.push({ tripleId: triple.triple_key, arm, ...repeat, seed: manifest.seed + repeat.repeat, triple });
@@ -423,7 +427,50 @@ async function loadPlan(options: Pick<RunCampaignPairOptions, "manifestPath" | "
 		if (plannedKeys.has(key)) return failure("startup", "planned workload has duplicate record key", { key });
 		plannedKeys.add(key);
 	}
-	return { ok: true, value: { manifest, pair, campaignDirectory: dirname(resolve(options.manifestPath)), calls } };
+	const plan = { manifest, pair, campaignDirectory: dirname(resolve(options.manifestPath)), calls } satisfies CampaignPlan;
+	const projectedBytes = calls.reduce((total, call) => total + projectedRecordBytes(plan, call), 0);
+	if (projectedBytes > CAMPAIGN_RECORDS_MAX_BYTES) return failure("startup", `projected pair journal is ${projectedBytes} bytes and exceeds the ${CAMPAIGN_RECORDS_MAX_BYTES} byte limit`);
+	return { ok: true, value: plan };
+}
+
+function parseTripleJsonl(bytes: Buffer, label: string): Result<CampaignTriple[]> {
+	const triples: CampaignTriple[] = [];
+	for (const [lineNumber, line] of bytes.toString("utf8").split("\n").entries()) {
+		if (line === "") continue;
+		try {
+			const parsed: unknown = JSON.parse(line);
+			if (!isCampaignTriple(parsed)) return failure("startup", `${label} line ${lineNumber + 1} is not a campaign triple`);
+			triples.push(parsed);
+		} catch { return failure("startup", `${label} line ${lineNumber + 1} is not valid JSON`); }
+	}
+	return { ok: true, value: triples };
+}
+
+async function loadCampaignTriples(corpusPath: string, corpusBytes: Buffer): Promise<Result<CampaignTriple[]>> {
+	let index: unknown;
+	try { index = JSON.parse(corpusBytes.toString("utf8")); } catch { return parseTripleJsonl(corpusBytes, "corpus"); }
+	if (!isRecord(index) || !Array.isArray(index.repos) || !Number.isInteger(index.triples_total)) return parseTripleJsonl(corpusBytes, "corpus");
+	if (index.repos.length !== FROZEN_TRIPLE_FILES.length) return failure("startup", "frozen corpus index does not contain the exact three repositories");
+	const triples: CampaignTriple[] = [];
+	let totalBytes = 0;
+	for (const [position, descriptor] of FROZEN_TRIPLE_FILES.entries()) {
+		const repo = index.repos[position];
+		if (!isRecord(repo) || repo.repo_id !== descriptor.repoId || !Number.isInteger(repo.triples_total) || !Array.isArray(repo.triple_keys) || !repo.triple_keys.every((key) => typeof key === "string")) return failure("startup", `frozen corpus repository ${position + 1} has an invalid identity`);
+		const path = join(dirname(corpusPath), descriptor.name);
+		const read = await readBoundedCampaignFile(path, CAMPAIGN_CORPUS_MAX_BYTES, descriptor.name, true);
+		if (!read.ok) return read;
+		totalBytes += read.value.byteLength;
+		if (totalBytes > CAMPAIGN_CORPUS_MAX_BYTES) return failure("startup", `frozen triple files exceed ${CAMPAIGN_CORPUS_MAX_BYTES} aggregate bytes`);
+		if (sha256(read.value) !== descriptor.sha256) return failure("startup", `${descriptor.name} SHA-256 does not match the reviewed frozen input`);
+		const parsed = parseTripleJsonl(read.value, descriptor.name);
+		if (!parsed.ok) return parsed;
+		const actualKeys = parsed.value.map((triple) => triple.triple_key).sort();
+		const expectedKeys = [...repo.triple_keys].sort();
+		if (parsed.value.length !== repo.triples_total || canonicalJson(actualKeys) !== canonicalJson(expectedKeys)) return failure("startup", `${descriptor.name} does not match the frozen corpus index keys and count`);
+		triples.push(...parsed.value);
+	}
+	if (triples.length !== index.triples_total) return failure("startup", "frozen triple total does not match the corpus index");
+	return { ok: true, value: triples };
 }
 
 export async function planCampaignPair(options: Pick<RunCampaignPairOptions, "manifestPath" | "pairId" | "allowNonLoopback">): Promise<Result<CampaignPlan>> {
@@ -481,6 +528,25 @@ export function campaignPairIdentityDigest(plan: CampaignPlan): string {
 		pair: plan.pair,
 		calls: plan.calls.map((call) => ({ tripleId: call.tripleId, arm: call.arm, repeat: call.repeat, temperature: call.temperature, seed: call.seed })),
 	}));
+}
+
+function projectedRecordBytes(plan: CampaignPlan, call: PlannedCall): number {
+	const staticRecord = {
+		campaignId: plan.manifest.campaignId,
+		pairId: plan.pair.pairId,
+		identityDigest: campaignIdentityDigest(plan, call),
+		model: plan.pair.model,
+		runtime: recordRuntime(plan.pair),
+		cache: plan.pair.cache,
+		serverConfiguration: plan.pair.serverConfiguration,
+		promptId: `${call.tripleId}|${call.arm}`,
+		tripleId: call.tripleId,
+		arm: call.arm,
+		repeat: call.repeat,
+		temperature: call.temperature,
+		seed: call.seed,
+	};
+	return Buffer.byteLength(JSON.stringify(staticRecord), "utf8") + CAMPAIGN_RECORD_DYNAMIC_MAX_BYTES;
 }
 
 interface WarmupEvidence {
@@ -543,7 +609,12 @@ export function validateCampaignCallRecord(value: unknown, plan: CampaignPlan, c
 	if (value.identityDigest !== campaignIdentityDigest(plan, call)) return failure("startup", "record identity digest does not match current call");
 	if (value.campaignId !== plan.manifest.campaignId || value.pairId !== plan.pair.pairId || value.tripleId !== call.tripleId || value.arm !== call.arm || value.repeat !== call.repeat || value.temperature !== call.temperature || value.seed !== call.seed || value.promptId !== `${call.tripleId}|${call.arm}`) return failure("startup", "existing record conditions do not match current call");
 	if (canonicalJson(value.model) !== canonicalJson(plan.pair.model) || canonicalJson(value.runtime) !== canonicalJson(recordRuntime(plan.pair)) || canonicalJson(value.cache) !== canonicalJson(plan.pair.cache) || canonicalJson(value.serverConfiguration) !== canonicalJson(plan.pair.serverConfiguration)) return failure("startup", "existing record identity does not match current pair");
-	if (!isRecord(value.timings) || !exactKeys(value.timings, ["totalMs", "warm"]) || typeof value.timings.totalMs !== "number" || !Number.isFinite(value.timings.totalMs) || value.timings.totalMs < 0 || typeof value.timings.warm !== "boolean") return failure("startup", "existing record has invalid timings");
+	if (!isRecord(value.timings)) return failure("startup", "existing record has invalid timings");
+	const timingKeys = Object.keys(value.timings);
+	if (!timingKeys.includes("totalMs") || !timingKeys.includes("warm") || timingKeys.some((key) => !["totalMs", "promptMs", "generationMs", "warm"].includes(key)) ||
+		typeof value.timings.totalMs !== "number" || !Number.isFinite(value.timings.totalMs) || value.timings.totalMs < 0 || typeof value.timings.warm !== "boolean" ||
+		(value.timings.promptMs !== undefined && (typeof value.timings.promptMs !== "number" || !Number.isFinite(value.timings.promptMs) || value.timings.promptMs < 0)) ||
+		(value.timings.generationMs !== undefined && (typeof value.timings.generationMs !== "number" || !Number.isFinite(value.timings.generationMs) || value.timings.generationMs < 0))) return failure("startup", "existing record has invalid timings");
 	if (!isRecord(value.tokens) || !exactKeys(value.tokens, ["input", "output"]) || typeof value.tokens.input !== "number" || !Number.isFinite(value.tokens.input) || value.tokens.input < 0 || typeof value.tokens.output !== "number" || !Number.isFinite(value.tokens.output) || value.tokens.output < 0) return failure("startup", "existing record has invalid tokens");
 	if (!Array.isArray(value.citations) || !value.citations.every((citation) => typeof citation === "string") || typeof value.schemaValid !== "boolean" || (value.answerSourceChannel !== null && value.answerSourceChannel !== "content" && value.answerSourceChannel !== "reasoning_content") || (value.failure !== null && !isFailure(value.failure))) return failure("startup", "existing record has invalid response fields");
 	const decision = value.decision === null ? null : validateDecision(value.decision);
@@ -567,16 +638,36 @@ export function validateCampaignCallRecord(value: unknown, plan: CampaignPlan, c
 	return { ok: true, value: value as unknown as CampaignCallRecord };
 }
 
-async function readExistingKeys(recordPath: string, plan: CampaignPlan): Promise<Result<Set<string>>> {
+async function readExistingKeys(recordPath: string, plan: CampaignPlan, sync: (fd: number) => void): Promise<Result<Set<string>>> {
 	const safeRecord = await validateRunnerMutationPath(recordPath, "campaign record");
 	if (!safeRecord.ok) return safeRecord;
 	if (!existsSync(safeRecord.value)) return { ok: true, value: new Set() };
 	const keys = new Set<string>();
 	const calls = new Map(plan.calls.map((call) => [campaignRecordKey(call), call]));
-	const bounded = await readBoundedCampaignFile(safeRecord.value, CAMPAIGN_RECORDS_MAX_BYTES, "pair records", true);
-	if (!bounded.ok) return bounded;
+	let fd: number;
+	try { fd = openSync(safeRecord.value, constants.O_RDWR | NO_FOLLOW); }
+	catch (error) { return failure("startup", `could not open pair records safely: ${(error as Error).message}`); }
+	let bytes: Buffer;
 	try {
-		for (const [lineNumber, line] of bounded.value.toString("utf8").split("\n").entries()) {
+		const metadata = fstatSync(fd);
+		if (!metadata.isFile()) return failure("startup", "pair records is not a regular file");
+		if (metadata.size > CAMPAIGN_RECORDS_MAX_BYTES) return failure("startup", `pair records exceeds ${CAMPAIGN_RECORDS_MAX_BYTES} byte limit`);
+		bytes = Buffer.alloc(metadata.size);
+		let offset = 0;
+		while (offset < bytes.length) {
+			const count = readSync(fd, bytes, offset, bytes.length - offset, offset);
+			if (count === 0) break;
+			offset += count;
+		}
+		if (offset !== metadata.size || fstatSync(fd).size !== metadata.size) return failure("startup", "pair records changed while being read under its pair lock");
+		if (bytes.length > 0 && bytes[bytes.length - 1] !== 0x0a) {
+			const lastNewline = bytes.lastIndexOf(0x0a);
+			const recoveredSize = lastNewline + 1;
+			ftruncateSync(fd, recoveredSize);
+			sync(fd);
+			bytes = bytes.subarray(0, recoveredSize);
+		}
+		for (const [lineNumber, line] of bytes.toString("utf8").split("\n").entries()) {
 			if (line === "") continue;
 			try {
 			const record = JSON.parse(line) as Partial<CampaignCallRecord>;
@@ -591,10 +682,11 @@ async function readExistingKeys(recordPath: string, plan: CampaignPlan): Promise
 			} catch { return failure("startup", `record line ${lineNumber + 1} is not valid JSON`); }
 		}
 	} catch (error) { return failure("startup", `could not read existing pair records: ${(error as Error).message}`); }
+	finally { closeSync(fd); }
 	return { ok: true, value: keys };
 }
 
-async function appendJsonl(recordPath: string, record: CampaignCallRecord): Promise<Result<true>> {
+async function appendJsonl(recordPath: string, record: CampaignCallRecord, maximumRecordBytes: number, write: (fd: number, bytes: Uint8Array, offset: number, length: number) => number, sync: (fd: number) => void): Promise<Result<true>> {
 	const safeRecord = await validateRunnerMutationPath(recordPath, "campaign record");
 	if (!safeRecord.ok) return safeRecord;
 	let fd: number;
@@ -602,7 +694,25 @@ async function appendJsonl(recordPath: string, record: CampaignCallRecord): Prom
 	catch (error) { return failure("startup", `could not open campaign record safely: ${(error as Error).message}`); }
 	try {
 		if (!fstatSync(fd).isFile()) return failure("startup", "campaign record must be a regular file");
-		writeSync(fd, JSON.stringify(record) + "\n", undefined, "utf8");
+		const bytes = Buffer.from(`${JSON.stringify(record)}\n`, "utf8");
+		if (bytes.byteLength > maximumRecordBytes) return failure("startup", `campaign record exceeds its ${maximumRecordBytes} byte projected limit`);
+		const currentSize = fstatSync(fd).size;
+		if (currentSize + bytes.byteLength > CAMPAIGN_RECORDS_MAX_BYTES) return failure("startup", `campaign record append would exceed ${CAMPAIGN_RECORDS_MAX_BYTES} byte pair limit`);
+		let offset = 0;
+		while (offset < bytes.byteLength) {
+			const count = write(fd, bytes, offset, bytes.byteLength - offset);
+			if (!Number.isInteger(count) || count <= 0 || count > bytes.byteLength - offset) throw new Error("record writer did not make bounded forward progress");
+			offset += count;
+		}
+		sync(fd);
+		let directoryFd: number | null = null;
+		try {
+			directoryFd = openSync(dirname(safeRecord.value), constants.O_RDONLY | (constants.O_DIRECTORY ?? 0) | NO_FOLLOW);
+			if (!fstatSync(directoryFd).isDirectory()) throw new Error("campaign records parent is not a directory");
+			fsyncSync(directoryFd);
+		} finally {
+			if (directoryFd !== null) closeSync(directoryFd);
+		}
 		return { ok: true, value: true };
 	} catch (error) {
 		return failure("startup", `could not append campaign record: ${(error as Error).message}`);
@@ -756,6 +866,7 @@ async function executeCall(plan: CampaignPlan, call: PlannedCall, fetchImpl: typ
 			}
 		}
 	}
+	if (callFailure !== null && callFailure.message.length > 4_096) callFailure = { ...callFailure, message: `${callFailure.message.slice(0, 4_080)} [truncated]` };
 	return {
 		campaignId: plan.manifest.campaignId, pairId: plan.pair.pairId, identityDigest: campaignIdentityDigest(plan, call), model: plan.pair.model, runtime: recordRuntime(plan.pair), cache: plan.pair.cache, serverConfiguration: plan.pair.serverConfiguration,
 		promptId: `${call.tripleId}|${call.arm}`, tripleId: call.tripleId, arm: call.arm, repeat: call.repeat, temperature: call.temperature, seed: call.seed,
@@ -779,7 +890,9 @@ export async function runCampaignPair(options: RunCampaignPairOptions): Promise<
 	const lock = await acquireLock(lockPath, options.processIdentityReader ?? readProcessIdentity);
 	if (!lock.ok) return lock;
 	try {
-		const existing = await readExistingKeys(recordPath, plan);
+		const recordWrite = options.recordWriteSync ?? ((fd: number, bytes: Uint8Array, offset: number, length: number): number => writeSync(fd, bytes, offset, length));
+		const recordSync = options.recordFsyncSync ?? fsyncSync;
+		const existing = await readExistingKeys(recordPath, plan, recordSync);
 		if (!existing.ok) return existing;
 		const plannedKeys = new Set(plan.calls.map(campaignRecordKey));
 		for (const key of existing.value) {
@@ -797,7 +910,7 @@ export async function runCampaignPair(options: RunCampaignPairOptions): Promise<
 		for (const call of plan.calls) {
 			if (existing.value.has(campaignRecordKey(call))) { skipped += 1; continue; }
 			const record = await executeCall(plan, call, fetchImpl, warm);
-			const appended = await appendJsonl(recordPath, record);
+			const appended = await appendJsonl(recordPath, record, projectedRecordBytes(plan, call), recordWrite, recordSync);
 			if (!appended.ok) return appended;
 			completed += 1;
 		}

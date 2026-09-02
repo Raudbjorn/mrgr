@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { readdirSync, readFileSync } from "node:fs";
+import { constants, readdirSync, readFileSync } from "node:fs";
 import { open } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative } from "node:path";
 
@@ -14,6 +14,15 @@ const BACKENDS = ["sycl", "vulkan", "openvino-stateless"] as const;
 const BUILD_BACKENDS = ["sycl", "vulkan", "openvino"] as const;
 const REQUIRED_PREFLIGHTS = ["operation", "server"] as const;
 const GGUF_METADATA_READ_LIMIT_BYTES = 67_108_864;
+const GGUF_MAX_TENSORS = 1_000_000;
+const GGML_TENSOR_TYPE_NAMES: Readonly<Record<number, string>> = {
+	0: "F32", 1: "F16", 2: "Q4_0", 3: "Q4_1", 6: "Q5_0", 7: "Q5_1", 8: "Q8_0", 9: "Q8_1",
+	10: "Q2_K", 11: "Q3_K", 12: "Q4_K", 13: "Q5_K", 14: "Q6_K", 15: "Q8_K", 16: "IQ2_XXS",
+	17: "IQ2_XS", 18: "IQ3_XXS", 19: "IQ1_S", 20: "IQ4_NL", 21: "IQ3_S", 22: "IQ2_S", 23: "IQ4_XS",
+	24: "I8", 25: "I16", 26: "I32", 27: "I64", 28: "F64", 29: "IQ1_M", 30: "BF16", 34: "TQ1_0",
+	35: "TQ2_0", 39: "MXFP4", 40: "NVFP4", 41: "Q1_0", 42: "Q2_0", 43: "TURBO2_0", 44: "TURBO3_0",
+	45: "TURBO4_0", 46: "TQ3_1S", 47: "TQ4_1S",
+};
 
 export type OperatorBackend = typeof BACKENDS[number];
 export type BuildBackend = typeof BUILD_BACKENDS[number];
@@ -209,7 +218,6 @@ export function parseGpuMemorySamples(output: string): OperatorResult<readonly G
 export function validateServerDecisionResponse(value: unknown): OperatorResult<Readonly<{ channel: "content" | "reasoning_content"; decision: Readonly<{ decision: "keep_ours" | "keep_theirs" | "compose" | "halt"; reason: string }>; inputTokens: number; outputTokens: number }>> {
 	if (!isRecord(value) || !Array.isArray(value.choices) || value.choices.length !== 1 || !isRecord(value.choices[0]) || !isRecord(value.choices[0].message) || !isRecord(value.usage) || !Number.isInteger(value.usage.prompt_tokens) || Number(value.usage.prompt_tokens) < 0 || !Number.isInteger(value.usage.completion_tokens) || Number(value.usage.completion_tokens) < 0) return failure("process", "server response lacks one choice and numeric token usage");
 	const message = value.choices[0].message;
-	if (typeof message.content === "string" && message.content.trim() !== "" && typeof message.reasoning_content === "string" && message.reasoning_content.trim() !== "") return failure("process", "server response ambiguously populated both supported channels");
 	const normalized = normalizeResponse({ message });
 	if (!normalized.ok) return failure("process", normalized.error.message);
 	let parsed: unknown;
@@ -574,7 +582,22 @@ export function validateModelEvidence(plan: OperatorPlan, evidence: {
 	const expectedFileType = candidate.candidateId === "incumbent-qwen3-coder-30b-a3b" ? 12 : 15;
 	if (evidence.metadata.fileType !== expectedFileType) return failure("process", `GGUF numeric general.file_type ${evidence.metadata.fileType} does not match the candidate family`);
 	if (evidence.metadata.architecture.trim() === "") return failure("process", "GGUF metadata does not contain general.architecture");
+	const tensorTypes = validateTensorTypeSummary(evidence.metadata.tensorTypes);
+	if (!tensorTypes.ok) return tensorTypes;
+	const requiredType = candidate.candidateId === "incumbent-qwen3-coder-30b-a3b" ? "Q3_K" : candidate.candidateId === "gpt-oss-20b" ? "MXFP4" : "Q4_K";
+	if (!tensorTypes.value.counts.some((entry) => entry.typeName === requiredType && entry.count > 0)) return failure("process", `GGUF tensor descriptors do not contain the required ${requiredType} candidate family`);
 	return { ok: true, value: { candidate, sha256: evidence.actualSha256, metadata: evidence.metadata } };
+}
+
+export interface GgufTensorTypeCount {
+	readonly typeId: number;
+	readonly typeName: string;
+	readonly count: number;
+}
+
+export interface GgufTensorTypeSummary {
+	readonly tensorCount: number;
+	readonly counts: readonly GgufTensorTypeCount[];
 }
 
 export interface GgufMetadataIdentity {
@@ -582,11 +605,25 @@ export interface GgufMetadataIdentity {
 	readonly generalName: string;
 	readonly architecture: string;
 	readonly fileType: number;
+	readonly tensorTypes: GgufTensorTypeSummary;
+}
+
+function validateTensorTypeSummary(value: unknown): OperatorResult<GgufTensorTypeSummary> {
+	if (!isRecord(value) || !Number.isInteger(value.tensorCount) || Number(value.tensorCount) < 1 || Number(value.tensorCount) > GGUF_MAX_TENSORS || !Array.isArray(value.counts) || value.counts.length < 1) return failure("process", "GGUF tensor-type summary must contain a positive bounded tensor count");
+	let total = 0;
+	let previous = -1;
+	for (const raw of value.counts) {
+		if (!isRecord(raw) || !Number.isInteger(raw.typeId) || Number(raw.typeId) <= previous || GGML_TENSOR_TYPE_NAMES[Number(raw.typeId)] !== raw.typeName || !Number.isInteger(raw.count) || Number(raw.count) < 1) return failure("process", "GGUF tensor-type summary is not canonical for the pinned runtime");
+		previous = Number(raw.typeId);
+		total += Number(raw.count);
+	}
+	if (total !== value.tensorCount) return failure("process", "GGUF tensor-type summary count does not match the descriptor count");
+	return { ok: true, value: value as unknown as GgufTensorTypeSummary };
 }
 
 export async function readGgufMetadata(path: string): Promise<OperatorResult<GgufMetadataIdentity>> {
 	let handle: Awaited<ReturnType<typeof open>>;
-	try { handle = await open(path, "r"); }
+	try { handle = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0)); }
 	catch (error) { return failure("process", `could not open GGUF metadata: ${(error as Error).message}`); }
 	try {
 		const metadata = await handle.stat();
@@ -640,7 +677,8 @@ export async function readGgufMetadata(path: string): Promise<OperatorResult<Ggu
 		offset = 4;
 		const version = readU32();
 		if (version < 2 || version > 3) return failure("process", `unsupported GGUF version ${version}`);
-		readU64(); // tensor count
+		const tensorCount = readU64();
+		if (tensorCount > GGUF_MAX_TENSORS) return failure("process", "GGUF tensor count exceeds the bounded limit");
 		const keyValueCount = readU64();
 		if (keyValueCount > 1_000_000) return failure("process", "GGUF metadata key count exceeds the bounded limit");
 		let generalName: string | undefined;
@@ -662,10 +700,25 @@ export async function readGgufMetadata(path: string): Promise<OperatorResult<Ggu
 			} else {
 				skipValue(type);
 			}
-			if (generalName !== undefined && architecture !== undefined && fileType !== undefined) break;
 		}
 		if (generalName === undefined || architecture === undefined || fileType === undefined) return failure("process", "GGUF metadata lacks general.name, general.architecture, or general.file_type");
-		return { ok: true, value: { version, generalName, architecture, fileType } };
+		const names = new Set<string>();
+		const typeCounts = new Map<number, number>();
+		for (let index = 0; index < tensorCount; index += 1) {
+			if (operatorWorkIsAborted()) return failure("process", "operator command was aborted while parsing GGUF tensor descriptors");
+			const tensorName = readString();
+			if (tensorName === "" || names.has(tensorName)) throw new Error("GGUF tensor descriptor names must be nonempty and unique");
+			names.add(tensorName);
+			const dimensions = readU32();
+			if (dimensions < 1 || dimensions > 4) throw new Error(`GGUF tensor ${tensorName} has an invalid dimension count`);
+			for (let dimension = 0; dimension < dimensions; dimension += 1) if (readU64() < 1) throw new Error(`GGUF tensor ${tensorName} has an empty dimension`);
+			const typeId = readU32();
+			if (GGML_TENSOR_TYPE_NAMES[typeId] === undefined) throw new Error(`GGUF tensor ${tensorName} uses unknown pinned ggml type ${typeId}`);
+			readU64(); // data offset; identity is the descriptor type/count, not physical layout.
+			typeCounts.set(typeId, (typeCounts.get(typeId) ?? 0) + 1);
+		}
+		const counts = Array.from(typeCounts.entries()).sort(([left], [right]) => left - right).map(([typeId, count]) => ({ typeId, typeName: GGML_TENSOR_TYPE_NAMES[typeId]!, count }));
+		return { ok: true, value: { version, generalName, architecture, fileType, tensorTypes: { tensorCount, counts } } };
 	} catch (error) {
 		return failure("process", `could not parse bounded GGUF metadata: ${(error as Error).message}`);
 	} finally {

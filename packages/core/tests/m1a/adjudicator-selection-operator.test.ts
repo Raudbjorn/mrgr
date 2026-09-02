@@ -21,7 +21,7 @@ import {
 	validateRuntimeBuildEvidence,
 	validateSourceCheckoutEvidence,
 } from "../../../../evidence/h0/adjudicator-selection/operator.js";
-import { validateCampaignManifest } from "../../../../evidence/h0/adjudicator-selection/runner.js";
+import { planCampaignPair, validateCampaignManifest } from "../../../../evidence/h0/adjudicator-selection/runner.js";
 import { atomicWriteJson, main as operatorMain, validateBoundExecutionIdentity } from "../../../../evidence/h0/_adjudicator_selection_operator.js";
 import * as operatorCliModule from "../../../../evidence/h0/_adjudicator_selection_operator.js";
 
@@ -59,6 +59,30 @@ afterEach(async () => {
 });
 
 describe("adjudicator operator plan", () => {
+	it("materializes frozen inputs and both templates beneath an external campaign root that dry-plans", async () => {
+		const campaignRoot = await mkdtemp(join(REPO_ROOT, ".external-campaign-materialization-"));
+		temporaryDirectories.push(campaignRoot);
+		const stdout: string[] = [];
+		const stderr: string[] = [];
+		expect(await operatorMain(["materialize-campaign", "--campaign-root", campaignRoot], { stdout: (line) => stdout.push(line), stderr: (line) => stderr.push(line) }), stderr.join("\n")).toBe(0);
+		for (const stage of ["compatibility", "quality"] as const) {
+			const manifestPath = join(campaignRoot, stage, "manifest.json");
+			const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
+			expect(manifest.corpus.path).toBe("../inputs/corpus.json");
+			expect(manifest.decisionSchema.path).toBe("../inputs/decision-schema.json");
+			manifest.pairs = manifest.pairs.map((pair: Record<string, unknown>) => ({ ...pair, model: { ...(pair.model as Record<string, unknown>), sha256: "a".repeat(64) }, runtime: { ...(pair.runtime as Record<string, unknown>), build: "fixture-build" } }));
+			await writeFile(manifestPath, `${JSON.stringify(manifest)}\n`);
+			const planned = await planCampaignPair({ manifestPath, pairId: manifest.pairs[0].pairId });
+			expect(planned, stage).toMatchObject({ ok: true });
+			if (planned.ok) expect(planned.value.calls).toHaveLength(stage === "compatibility" ? 18 : 270);
+		}
+		expect(await readFile(join(campaignRoot, "inputs", "corpus.json"))).toEqual(await readFile(join(REPO_ROOT, "evidence/h0/corpus.json")));
+		expect(await readFile(join(campaignRoot, "inputs", "decision-schema.json"))).toEqual(await readFile(join(REPO_ROOT, "evidence/h0/decision-schema.json")));
+		await writeFile(join(campaignRoot, "inputs", "triples-jq-diff3.jsonl"), "{}\n", { flag: "a" });
+		const compatibility = JSON.parse(await readFile(join(campaignRoot, "compatibility", "manifest.json"), "utf8"));
+		expect(await planCampaignPair({ manifestPath: join(campaignRoot, "compatibility", "manifest.json"), pairId: compatibility.pairs[0].pairId })).toMatchObject({ ok: false, error: { kind: "startup", message: expect.stringContaining("SHA-256") } });
+	});
+
 	it("expands the four ordered candidates into an explicit supported/conditional/skip matrix", async () => {
 		const result = await loadOperatorPlan(PLAN_PATH);
 		expect(result).toMatchObject({ ok: true });
@@ -140,6 +164,8 @@ describe("adjudicator operator plan", () => {
 		expect({ ...quality, stage: "compatibility" }).toEqual(compatibility);
 		for (const pair of compatibility.pairs as Array<Record<string, unknown>>) {
 			const config = pair.serverConfiguration as Record<string, unknown>;
+			const model = pair.model as Record<string, unknown>;
+			expect((model.ggufMetadata as Record<string, unknown>).tensorTypes).toEqual({ tensorCount: "REPLACE_WITH_LLAMA_GGUF_TENSOR_COUNT", counts: "REPLACE_WITH_CANONICAL_SORTED_LLAMA_GGUF_TENSOR_TYPE_COUNTS" });
 			for (const field of ["binary", "cliBinary", "benchBinary", "tokenizeBinary", "ggufBinary", "binarySha256", "cliBinarySha256", "benchBinarySha256", "tokenizeBinarySha256", "ggufBinarySha256", "runtimeEvidence", "runtimeEvidenceDigest", "modelPath", "modelEvidence", "modelEvidenceDigest", "preflightEvidenceByStage"]) expect(config).toHaveProperty(field);
 			expect(config.preflightEvidenceByStage).toEqual(expect.objectContaining({ compatibility: expect.any(String), quality: expect.any(String) }));
 		}
@@ -225,7 +251,8 @@ describe("adjudicator operator workflow", () => {
 		if (validate === undefined) return;
 		const response = { choices: [{ message: { content: '{"decision":"halt","reason":"fixture"}' } }], usage: { prompt_tokens: 111, completion_tokens: 7 } };
 		expect(validate(response)).toMatchObject({ ok: true, value: { channel: "content", decision: { decision: "halt", reason: "fixture" }, inputTokens: 111, outputTokens: 7 } });
-		expect(validate({ choices: [{ message: { content: response.choices[0]!.message.content, reasoning_content: response.choices[0]!.message.content } }], usage: response.usage })).toMatchObject({ ok: false });
+		expect(validate({ choices: [{ message: { content: response.choices[0]!.message.content, reasoning_content: '{"decision":"keep_theirs","reason":"ignored"}' } }], usage: response.usage })).toMatchObject({ ok: true, value: { channel: "content", decision: { decision: "halt", reason: "fixture" } } });
+		expect(validate({ choices: [{ message: { content: "", reasoning_content: 'analysis {"decision":"compose","reason":"reasoning fixture"}' } }], usage: response.usage })).toMatchObject({ ok: true, value: { channel: "reasoning_content", decision: { decision: "compose", reason: "reasoning fixture" } } });
 		expect(validate({ status: "ok" })).toMatchObject({ ok: false });
 	});
 
@@ -363,12 +390,14 @@ describe("adjudicator operator workflow", () => {
 			candidateId: "gemma-4-12b",
 			expectedSha256: "a".repeat(64),
 			actualSha256: "a".repeat(64),
-			metadata: { version: 3, generalName: "bartowski/gemma-4-12B-it", architecture: "gemma4", fileType: 15 },
+			metadata: { version: 3, generalName: "bartowski/gemma-4-12B-it", architecture: "gemma4", fileType: 15, tensorTypes: { tensorCount: 3, counts: [{ typeId: 0, typeName: "F32", count: 1 }, { typeId: 12, typeName: "Q4_K", count: 2 }] } },
 		};
 		expect(validateModelEvidence(loaded.value, evidence)).toMatchObject({ ok: true });
 		expect(validateModelEvidence(loaded.value, { ...evidence, actualSha256: "b".repeat(64) })).toMatchObject({ ok: false });
 		expect(validateModelEvidence(loaded.value, { ...evidence, metadata: { ...evidence.metadata, fileType: 16 } })).toMatchObject({ ok: false });
 		expect(validateModelEvidence(loaded.value, { ...evidence, metadata: { ...evidence.metadata, generalName: "" } })).toMatchObject({ ok: false });
+		expect(validateModelEvidence(loaded.value, { ...evidence, metadata: { ...evidence.metadata, tensorTypes: { tensorCount: 3, counts: [{ typeId: 0, typeName: "F32", count: 3 }] } } })).toMatchObject({ ok: false, error: { message: expect.stringContaining("Q4_K") } });
+		expect(validateModelEvidence(loaded.value, { ...evidence, metadata: { ...evidence.metadata, tensorTypes: { tensorCount: 2, counts: [{ typeId: 12, typeName: "Q4_K", count: 3 }] } } })).toMatchObject({ ok: false });
 	});
 
 	it("rehashes and binds the exact backend, five binaries, build flags, GGUF, and manifest metadata", async () => {
@@ -451,13 +480,15 @@ describe("adjudicator operator workflow", () => {
 		const ggufU32 = (value: number): void => { const bytes = Buffer.alloc(4); bytes.writeUInt32LE(value); ggufChunks.push(bytes); };
 		const ggufU64 = (value: number): void => { const bytes = Buffer.alloc(8); bytes.writeBigUInt64LE(BigInt(value)); ggufChunks.push(bytes); };
 		const ggufString = (value: string): void => { const bytes = Buffer.from(value); ggufU64(bytes.length); ggufChunks.push(bytes); };
-		ggufU32(3); ggufU64(0); ggufU64(3);
+		ggufU32(3); ggufU64(2); ggufU64(3);
 		ggufString("general.name"); ggufU32(8); ggufString("bartowski/gemma-4-12B-it");
 		ggufString("general.architecture"); ggufU32(8); ggufString("gemma4");
 		ggufString("general.file_type"); ggufU32(4); ggufU32(15);
+		ggufString("blk.0.weight"); ggufU32(2); ggufU64(32); ggufU64(32); ggufU32(12); ggufU64(0);
+		ggufString("output_norm.weight"); ggufU32(1); ggufU64(32); ggufU32(0); ggufU64(1024);
 		const modelContents = Buffer.concat(ggufChunks);
 		await writeFile(modelPath, modelContents);
-		const ggufMetadata = { version: 3, generalName: "bartowski/gemma-4-12B-it", architecture: "gemma4", fileType: 15 };
+		const ggufMetadata = { version: 3, generalName: "bartowski/gemma-4-12B-it", architecture: "gemma4", fileType: 15, tensorTypes: { tensorCount: 2, counts: [{ typeId: 0, typeName: "F32", count: 1 }, { typeId: 12, typeName: "Q4_K", count: 1 }] } };
 		const modelBody = { formatVersion: 2, kind: "model", candidateId: "gemma-4-12b", modelPath, sha256: digest(modelContents), ggufQuant: "Q4_K_M", ggufMetadata, ggufChecker: { executable: binaryRecords["llama-gguf"]!.path, sha256: binaryRecords["llama-gguf"]!.sha256, stdout: "ok", stderr: "" } };
 		const modelRecord = { ...modelBody, identityDigest: digest(canonicalJson(modelBody)) };
 		const modelEvidencePath = join(directory, "model.json");
@@ -465,7 +496,7 @@ describe("adjudicator operator workflow", () => {
 		const pair = {
 			pairId: "gemma-4-12b-sycl",
 			endpoint: "http://127.0.0.1:18085",
-			model: { name: "bartowski/gemma-4-12B-it", sha256: modelBody.sha256, ggufQuant: "Q4_K_M", ggufMetadata: { metadataEvidence: modelEvidencePath, generalName: ggufMetadata.generalName, architecture: ggufMetadata.architecture, fileType: ggufMetadata.fileType } },
+			model: { name: "bartowski/gemma-4-12B-it", sha256: modelBody.sha256, ggufQuant: "Q4_K_M", ggufMetadata: { metadataEvidence: modelEvidencePath, generalName: ggufMetadata.generalName, architecture: ggufMetadata.architecture, fileType: ggufMetadata.fileType, tensorTypes: ggufMetadata.tensorTypes } },
 			runtime: { repository: PINNED_REPOSITORY, commit: PINNED_COMMIT, build: runtimeRecord.identityDigest, backend: "sycl", dirty: false },
 			cache: { keyType: "q8_0", valueType: "f16" },
 			serverConfiguration: {
@@ -492,6 +523,7 @@ describe("adjudicator operator workflow", () => {
 		expect(await validateBoundExecutionIdentity(loaded.value, pair, { ...options, serverBinary: pair.serverConfiguration.cliBinary })).toMatchObject({ ok: false });
 		expect(await validateBoundExecutionIdentity(loaded.value, { ...pair, serverConfiguration: { ...pair.serverConfiguration, binarySha256: "0".repeat(64) } }, options)).toMatchObject({ ok: false });
 		expect(await validateBoundExecutionIdentity(loaded.value, { ...pair, model: { ...pair.model, ggufMetadata: { ...pair.model.ggufMetadata, architecture: "wrong" } } }, options)).toMatchObject({ ok: false });
+		expect(await validateBoundExecutionIdentity(loaded.value, { ...pair, model: { ...pair.model, ggufMetadata: { ...pair.model.ggufMetadata, tensorTypes: { tensorCount: 2, counts: [{ typeId: 12, typeName: "Q4_K", count: 2 }] } } } }, options)).toMatchObject({ ok: false });
 		const substitutedRootBody = { ...runtimeBody, buildConfiguration: { ...runtimeBody.buildConfiguration, mklDir: "/tmp/substituted" } };
 		const substitutedRootRecord = { ...substitutedRootBody, identityDigest: digest(canonicalJson(substitutedRootBody)) };
 		await writeFile(runtimeEvidencePath, `${JSON.stringify(substitutedRootRecord)}\n`);
@@ -512,14 +544,17 @@ describe("adjudicator operator workflow", () => {
 		const string = (value: string): void => { const bytes = Buffer.from(value); u64(bytes.length); chunks.push(bytes); };
 		chunks.push(Buffer.from("GGUF"));
 		u32(3);
-		u64(0);
+		u64(3);
 		u64(3);
 		string("general.name"); u32(8); string("bartowski/gemma-4-12B-it");
 		string("general.architecture"); u32(8); string("gemma4");
 		string("general.file_type"); u32(4); u32(15);
+		string("blk.0.attn_q.weight"); u32(2); u64(32); u64(32); u32(12); u64(0);
+		string("blk.0.attn_norm.weight"); u32(1); u64(32); u32(14); u64(1024);
+		string("output.weight"); u32(2); u64(32); u64(32); u32(0); u64(2048);
 		await writeFile(path, Buffer.concat(chunks));
 
-		expect(await readGgufMetadata(path)).toEqual({ ok: true, value: { version: 3, generalName: "bartowski/gemma-4-12B-it", architecture: "gemma4", fileType: 15 } });
+		expect(await readGgufMetadata(path)).toEqual({ ok: true, value: { version: 3, generalName: "bartowski/gemma-4-12B-it", architecture: "gemma4", fileType: 15, tensorTypes: { tensorCount: 3, counts: [{ typeId: 0, typeName: "F32", count: 1 }, { typeId: 12, typeName: "Q4_K", count: 1 }, { typeId: 14, typeName: "Q6_K", count: 1 }] } } });
 		await writeFile(path, Buffer.from("GGUF"));
 		expect(await readGgufMetadata(path)).toMatchObject({ ok: false, error: { kind: "process" } });
 	});
@@ -564,7 +599,7 @@ describe("adjudicator operator workflow", () => {
 			modelPath,
 			sizeBytes: Buffer.concat(chunks).length,
 			sha256: result.sha256,
-			ggufMetadata: { version: 3, generalName: "Qwen3-Coder-30B-A3B-Instruct", architecture: "qwen3moe", fileType: 12 },
+			ggufMetadata: { version: 3, generalName: "Qwen3-Coder-30B-A3B-Instruct", architecture: "qwen3moe", fileType: 12, tensorTypes: { tensorCount: 0, counts: [] } },
 			candidateIdentityMatches: false,
 			identityMismatchReason: expect.stringContaining("Q3_K family"),
 			verificationLevel: "bounded-header-without-pinned-runtime-checker",

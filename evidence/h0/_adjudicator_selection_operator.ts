@@ -4,7 +4,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { constants } from "node:fs";
 import { access, mkdir, open, readFile, realpath, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { connect } from "node:net";
 
 import { buildCampaignMessages } from "./adjudicator-selection/prompts.js";
@@ -59,6 +59,19 @@ const MAX_EVIDENCE_BYTES = 16_777_216;
 const MAX_MODEL_BYTES = 68_719_476_736;
 const MAX_RUNTIME_BINARY_BYTES = 1_073_741_824;
 const MODEL_FILE_TYPES: Readonly<Record<string, number>> = { "incumbent-qwen3-coder-30b-a3b": 12, "gpt-oss-20b": 15, "gemma-4-12b": 15, "qwen3-14b-official": 15 };
+const FROZEN_CORPUS_SHA256 = "35305a335f3b5a4331ba98eabdb1c8df1d14c0ac5a54eb058fd6115a1062d642";
+const FROZEN_SCHEMA_SHA256 = "afc193f86ddcf15ef364d07418e64409857804a906576bd7be737d8ae96683d0";
+const MATERIALIZATION_FILES = {
+	corpus: fileURLToPath(new URL("./corpus.json", import.meta.url)),
+	schema: fileURLToPath(new URL("./decision-schema.json", import.meta.url)),
+	compatibility: fileURLToPath(new URL("./adjudicator-selection/manifest.compatibility.template.json", import.meta.url)),
+	quality: fileURLToPath(new URL("./adjudicator-selection/manifest.quality.template.json", import.meta.url)),
+	triples: [
+		{ name: "triples-jq-diff3.jsonl", path: fileURLToPath(new URL("./triples-jq-diff3.jsonl", import.meta.url)), sha256: "fa7d989adf5fe357cea27f95d405e59560d2fc4bfe8dbc3ad0af6b6ae0438c9c" },
+		{ name: "triples-cli-diff3.jsonl", path: fileURLToPath(new URL("./triples-cli-diff3.jsonl", import.meta.url)), sha256: "deb3431c4f580d759ff4ada010adc7d73b41fb0bf818f8afa7fd543da5973ae6" },
+		{ name: "triples-redis-diff3.jsonl", path: fileURLToPath(new URL("./triples-redis-diff3.jsonl", import.meta.url)), sha256: "cc961def85d7c0ac46e097292c31b9f3ce7721e1fb1958a5901a2291b8cfafbb" },
+	],
+} as const;
 
 export interface CliIo {
 	readonly stdout: (line: string) => void;
@@ -120,6 +133,11 @@ export async function atomicWriteJson(path: string, value: unknown): Promise<voi
 	assertMutationAllowed();
 	const serialized = serializeBoundedJson(value, MAX_EVIDENCE_BYTES);
 	if (!serialized.ok) throw new Error(serialized.error.message);
+	await atomicWriteBytes(path, serialized.value, MAX_EVIDENCE_BYTES, "evidence output");
+}
+
+async function atomicWriteBytes(path: string, bytes: Uint8Array, maximumBytes: number, label: string): Promise<void> {
+	if (bytes.byteLength > maximumBytes) throw new Error(`${label} exceeds ${maximumBytes} bytes`);
 	const beforeCreate = await validateSafeDestinationPath(path, "evidence output");
 	if (!beforeCreate.ok) throw new Error(beforeCreate.error.message);
 	assertMutationAllowed();
@@ -131,7 +149,7 @@ export async function atomicWriteJson(path: string, value: unknown): Promise<voi
 		const safeTemporary = await validateSafeDestinationPath(temporary, "temporary evidence output");
 		if (!safeTemporary.ok) throw new Error(safeTemporary.error.message);
 		assertMutationAllowed();
-		await writeFile(temporary, serialized.value, { mode: 0o600, flag: "wx" });
+		await writeFile(temporary, bytes, { mode: 0o600, flag: "wx" });
 		const beforeRename = await validateSafeDestinationPath(path, "evidence output");
 		if (!beforeRename.ok) throw new Error(beforeRename.error.message);
 		assertMutationAllowed();
@@ -143,6 +161,60 @@ export async function atomicWriteJson(path: string, value: unknown): Promise<voi
 		}
 		throw error;
 	}
+}
+
+async function commandMaterializeCampaign(parsed: ParsedArguments): Promise<OperatorResult<unknown>> {
+	const rootRaw = required(parsed, "--campaign-root");
+	if (!rootRaw.ok) return rootRaw;
+	if (!isAbsolute(rootRaw.value)) return usage("--campaign-root must be an absolute path");
+	const safeRoot = await validateSafeDestinationPath(rootRaw.value, "campaign root");
+	if (!safeRoot.ok) return safeRoot;
+	const [corpus, schema, compatibility, quality] = await Promise.all([
+		readBoundedCampaignFile(MATERIALIZATION_FILES.corpus, 134_217_728, "frozen corpus", true),
+		readBoundedCampaignFile(MATERIALIZATION_FILES.schema, 1_048_576, "frozen decision schema", true),
+		readBoundedCampaignFile(MATERIALIZATION_FILES.compatibility, 1_048_576, "compatibility template", true),
+		readBoundedCampaignFile(MATERIALIZATION_FILES.quality, 1_048_576, "quality template", true),
+	]);
+	if (!corpus.ok) return { ok: false, error: { kind: "process", message: corpus.error.message } };
+	if (!schema.ok) return { ok: false, error: { kind: "process", message: schema.error.message } };
+	if (!compatibility.ok) return { ok: false, error: { kind: "process", message: compatibility.error.message } };
+	if (!quality.ok) return { ok: false, error: { kind: "process", message: quality.error.message } };
+	const corpusSha = createHash("sha256").update(corpus.value).digest("hex");
+	const schemaSha = createHash("sha256").update(schema.value).digest("hex");
+	if (corpusSha !== FROZEN_CORPUS_SHA256 || schemaSha !== FROZEN_SCHEMA_SHA256) return usage("checked-in frozen inputs do not match their reviewed SHA-256 values");
+	for (const [stage, bytes] of [["compatibility", compatibility.value], ["quality", quality.value]] as const) {
+		let template: unknown;
+		try { template = JSON.parse(bytes.toString("utf8")); } catch { return usage(`${stage} template is not valid JSON`); }
+		if (!isRecord(template) || template.stage !== stage || !isRecord(template.corpus) || template.corpus.path !== "../inputs/corpus.json" || template.corpus.sha256 !== corpusSha || !isRecord(template.decisionSchema) || template.decisionSchema.path !== "../inputs/decision-schema.json" || template.decisionSchema.sha256 !== schemaSha) return usage(`${stage} template does not bind the external frozen-input layout and reviewed hashes`);
+	}
+	const tripleInputs: Array<Readonly<{ name: string; bytes: Buffer }>> = [];
+	let tripleBytes = 0;
+	for (const descriptor of MATERIALIZATION_FILES.triples) {
+		const read = await readBoundedCampaignFile(descriptor.path, 134_217_728, descriptor.name, true);
+		if (!read.ok) return { ok: false, error: { kind: "process", message: read.error.message } };
+		tripleBytes += read.value.byteLength;
+		if (tripleBytes > 134_217_728 || createHash("sha256").update(read.value).digest("hex") !== descriptor.sha256) return usage("checked-in frozen triple inputs exceed the aggregate bound or do not match reviewed SHA-256 values");
+		tripleInputs.push({ name: descriptor.name, bytes: read.value });
+	}
+	const outputs = {
+		corpus: join(safeRoot.value, "inputs", "corpus.json"),
+		decisionSchema: join(safeRoot.value, "inputs", "decision-schema.json"),
+		compatibilityManifest: join(safeRoot.value, "compatibility", "manifest.json"),
+		qualityManifest: join(safeRoot.value, "quality", "manifest.json"),
+	};
+	const destinations = [...Object.values(outputs), ...tripleInputs.map((input) => join(safeRoot.value, "inputs", input.name))];
+	for (const destination of destinations) {
+		try { await access(destination); return usage(`materialization destination already exists: ${destination}`); }
+		catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") return usage(`could not verify materialization destination: ${destination}`); }
+	}
+	try {
+		await atomicWriteBytes(outputs.corpus, corpus.value, 134_217_728, "frozen corpus");
+		await atomicWriteBytes(outputs.decisionSchema, schema.value, 1_048_576, "frozen decision schema");
+		for (const input of tripleInputs) await atomicWriteBytes(join(safeRoot.value, "inputs", input.name), input.bytes, 134_217_728, input.name);
+		await atomicWriteBytes(outputs.compatibilityManifest, compatibility.value, 1_048_576, "compatibility template");
+		await atomicWriteBytes(outputs.qualityManifest, quality.value, 1_048_576, "quality template");
+	} catch (error) { return { ok: false, error: { kind: "process", message: `could not atomically materialize campaign: ${(error as Error).message}` } }; }
+	return { ok: true, value: { campaignRoot: safeRoot.value, inputs: { corpusSha256: corpusSha, decisionSchemaSha256: schemaSha }, outputs } };
 }
 
 async function loadPlanOption(parsed: ParsedArguments): Promise<OperatorResult<OperatorPlan>> {
@@ -493,6 +565,8 @@ export async function validateBoundExecutionIdentity(plan: OperatorPlan, pair: C
 	const currentGgufMetadata = await readGgufMetadata(options.modelPath);
 	if (!currentGgufMetadata.ok) return currentGgufMetadata;
 	if (canonicalJson(currentGgufMetadata.value) !== canonicalJson(model.value.ggufMetadata)) return usage("current GGUF metadata does not match verified model evidence");
+	const currentModelContract = validateModelEvidence(plan, { candidateId: options.rowCandidateId, expectedSha256: pair.model.sha256, actualSha256: actualModelSha.value, metadata: currentGgufMetadata.value });
+	if (!currentModelContract.ok) return currentModelContract;
 	const currentGgufCheck = await runBoundedCommand({ executable: binaries.gguf!.path, args: [options.modelPath, "r", "n"] }, { timeoutMs: PREFLIGHT_OPERATION_TIMEOUT_MS, maximumOutputBytes: MAX_COMMAND_OUTPUT_BYTES });
 	if (!currentGgufCheck.ok) return currentGgufCheck;
 	const expectedConfig: Readonly<Record<string, unknown>> = {
@@ -514,7 +588,7 @@ export async function validateBoundExecutionIdentity(plan: OperatorPlan, pair: C
 	};
 	for (const [key, expected] of Object.entries(expectedConfig)) if (config[key] !== expected) return usage(`manifest serverConfiguration.${key} does not match verified execution identity`);
 	if (isRecord(pair.model.ggufMetadata)) {
-		if (pair.model.ggufMetadata.metadataEvidence !== options.modelEvidencePath || pair.model.ggufMetadata.generalName !== model.value.ggufMetadata.generalName || pair.model.ggufMetadata.architecture !== model.value.ggufMetadata.architecture || pair.model.ggufMetadata.fileType !== model.value.ggufMetadata.fileType) return usage("manifest GGUF metadata does not match the verified model record");
+		if (pair.model.ggufMetadata.metadataEvidence !== options.modelEvidencePath || pair.model.ggufMetadata.generalName !== model.value.ggufMetadata.generalName || pair.model.ggufMetadata.architecture !== model.value.ggufMetadata.architecture || pair.model.ggufMetadata.fileType !== model.value.ggufMetadata.fileType || canonicalJson(pair.model.ggufMetadata.tensorTypes) !== canonicalJson(model.value.ggufMetadata.tensorTypes)) return usage("manifest GGUF metadata does not match the verified model record");
 	}
 	return { ok: true, value: {
 		runtimeEvidencePath: options.runtimeEvidencePath,
@@ -575,7 +649,7 @@ function strictServerConfiguration(pair: CampaignPair, expectedContextTokens: nu
 
 async function loadCompletePairRecords(campaignPlan: CampaignPlan): Promise<OperatorResult<readonly CampaignCallRecord[]>> {
 	const recordPath = join(campaignPlan.campaignDirectory, "records", `${campaignPlan.pair.pairId}.jsonl`);
-	const bytes = await readBoundedCampaignFile(recordPath, CAMPAIGN_RECORDS_MAX_BYTES, "campaign pair records");
+	const bytes = await readBoundedCampaignFile(recordPath, CAMPAIGN_RECORDS_MAX_BYTES, "campaign pair records", true);
 	if (!bytes.ok) return { ok: false, error: { kind: "process", message: bytes.error.message } };
 	const lines = bytes.value.toString("utf8").split("\n").filter((line) => line !== "");
 	if (lines.length !== campaignPlan.calls.length) return usage(`pair records are incomplete: expected ${campaignPlan.calls.length}, found ${lines.length}`);
@@ -1122,7 +1196,7 @@ async function commandCompatibilityGate(parsed: ParsedArguments): Promise<Operat
 	return { ok: true, value: { evidencePath: output, passed: hardGates.passed, failures: hardGates.failures } };
 }
 
-async function canonicalCompatibilityGate(campaignPlan: CampaignPlan): Promise<OperatorResult<Record<string, unknown>>> {
+export async function canonicalCompatibilityGate(campaignPlan: CampaignPlan): Promise<OperatorResult<Record<string, unknown>>> {
 	if (campaignPlan.manifest.stage !== "compatibility" || campaignPlan.calls.length !== 18) return usage("compatibility gate requires the exact 18-call compatibility workload");
 	const records = await loadCompletePairRecords(campaignPlan);
 	if (!records.ok) return records;
@@ -1397,6 +1471,7 @@ export async function main(args: readonly string[], io: CliIo = systemIo): Promi
 		let result: OperatorResult<unknown>;
 		try {
 			if (parsed.value.command === "validate-plan") result = await loadPlanOption(parsed.value);
+			else if (parsed.value.command === "materialize-campaign") result = await commandMaterializeCampaign(parsed.value);
 			else if (parsed.value.command === "build-runtime") result = await commandBuildRuntime(parsed.value, io);
 			else if (parsed.value.command === "verify-runtime") result = await commandVerifyRuntime(parsed.value);
 			else if (parsed.value.command === "verify-model") result = await commandVerifyModel(parsed.value);

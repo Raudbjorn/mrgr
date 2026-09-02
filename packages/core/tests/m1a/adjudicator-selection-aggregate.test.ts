@@ -160,6 +160,32 @@ afterEach(async () => {
 });
 
 describe("adjudicator-selection campaign aggregation", () => {
+	it("never authorizes quality after a complete response-shape-only compatibility run", async () => {
+		const fixture = await writeCampaignFixture();
+		const path = fixture.recordPaths["compatibility/challenger-a"]!;
+		const records = (await readFile(path, "utf8")).trimEnd().split("\n").map((line) => JSON.parse(line));
+		await writeFile(path, `${records.map((record) => JSON.stringify({
+			...record,
+			decision: null,
+			citations: [],
+			schemaValid: false,
+			answerSourceChannel: null,
+			failure: { kind: "response-shape", message: "fixture response shape failure" },
+		})).join("\n")}\n`);
+		const result = await aggregateCampaign({ campaignRoot: fixture.root });
+		expect(result).toMatchObject({ ok: false, error: { kind: "startup", message: expect.stringContaining("did not pass") } });
+	});
+
+	it("accepts finite nonnegative optional prompt and generation timings during aggregation", async () => {
+		const fixture = await writeCampaignFixture();
+		for (const path of Object.values(fixture.recordPaths)) {
+			const records = (await readFile(path, "utf8")).trimEnd().split("\n").map((line) => JSON.parse(line));
+			records[0].timings = { ...records[0].timings, promptMs: 3.25, generationMs: 4.5 };
+			await writeFile(path, `${records.map((record) => JSON.stringify(record)).join("\n")}\n`);
+		}
+		expect(await aggregateCampaign({ campaignRoot: fixture.root })).toMatchObject({ ok: true });
+	});
+
 	it("rejects mixed cold/warm record sets in both compatibility and quality", async () => {
 		for (const stage of ["compatibility", "quality"] as const) {
 			const fixture = await writeCampaignFixture({ coldRecord: { stage, pairId: "challenger-a", ordinal: 7 } });

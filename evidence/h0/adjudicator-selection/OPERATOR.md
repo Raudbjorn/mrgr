@@ -126,18 +126,24 @@ binary, linked backend, or model.
 
 ## Models and manifest materialization
 
-Copy both templates; never edit the checked-in copies. They contain identical
-pair identity/configuration and differ only by stage, so Task 3 can verify the
-cross-stage campaign conditions:
+Materialize the reviewed frozen inputs and both templates atomically beneath
+the external campaign root; never edit the checked-in copies. The command
+verifies the exact checked-in SHA-256 values and bounded sizes before copying.
+It creates `inputs/corpus.json`, `inputs/decision-schema.json`, and the three
+frozen triple JSONL sidecars bound by the corpus index. Both manifests resolve
+their inputs through `../inputs/...`, contain identical pair
+identity/configuration, and differ only by stage:
 
 ```bash
-install -d -m 700 "$CAMPAIGN_ROOT/compatibility" "$CAMPAIGN_ROOT/quality"
-cp "$REPOSITORY/evidence/h0/adjudicator-selection/manifest.compatibility.template.json" \
-  "$CAMPAIGN_ROOT/compatibility/manifest.json"
-cp "$REPOSITORY/evidence/h0/adjudicator-selection/manifest.quality.template.json" \
-  "$CAMPAIGN_ROOT/quality/manifest.json"
-chmod 600 "$CAMPAIGN_ROOT/compatibility/manifest.json" "$CAMPAIGN_ROOT/quality/manifest.json"
+"$TSX" "$OPERATOR" materialize-campaign --campaign-root "$CAMPAIGN_ROOT"
 ```
+
+The command refuses relative/protected destinations, follows no source-file
+symlinks, bounds each input and the aggregate triple bytes, uses exclusive
+temporary files followed by rename, and leaves unresolved `REPLACE_*` values
+fail-closed for operator review. Rename is atomic on the destination
+filesystem; this runbook does not claim power-loss durability for the four-file
+materialization as a group.
 
 For each present model, obtain its expected SHA-256 from the controlled model
 acquisition record, not from the file being checked. Run the bounded verifier
@@ -154,10 +160,17 @@ with the `llama-gguf` from that row's isolated backend build:
 ```
 
 The verifier hashes a bounded regular file, detects changes during hashing,
-parses bounded GGUF header metadata, and runs the exact hashed `llama-gguf`
-checker from the runtime record. Fill both manifests with the emitted model and
+parses bounded GGUF metadata and every tensor descriptor, and runs the exact
+hashed `llama-gguf` checker from the runtime record. `general.file_type` names
+the GGUF quantization family; it does not mean every tensor has that type.
+For example, Q4_K_M normally mixes Q4_K weights with F32/F16/Q6_K tensors. The
+evidence therefore records a canonical numeric-type-sorted summary containing
+the exact descriptor count and per-type counts. The candidate contract requires
+Q3_K for the incumbent, MXFP4 for gpt-oss, and Q4_K for Gemma/Qwen, while
+allowing the expected mixed precision tensors. Fill both manifests with the
+emitted model and
 runtime identity digests, absolute paths and SHA-256 values for all five
-binaries, exact GGUF path/SHA/metadata, numeric context limits, and one
+binaries, exact GGUF path/SHA/metadata including `tensorTypes`, numeric context limits, and one
 separately stamped campaign ID. `runtime.build` is the canonical runtime
 evidence digest. For every model or backend unavailable at campaign time,
 remove the runnable entry and append the same `skippedPairs` entry to both

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+	CAMPAIGN_ARMS,
 	evaluateHardGates,
 	holmAdjust,
 	normalizeResponse,
@@ -175,8 +176,16 @@ const passingGates = {
 		"ambiguous-channel": 0,
 		schema: 0,
 		"fabricated-citation": 0,
+		"response-shape": 0,
 	},
 } as const;
+
+const exactArmComparisons = CAMPAIGN_ARMS.map((arm) => ({
+	arm,
+	challengerOnly: 8,
+	incumbentOnly: 0,
+	pValue: 0.001,
+}));
 
 function candidate(
 	pairId: string,
@@ -190,12 +199,42 @@ function candidate(
 		warmP95LatencyMs: 10,
 		hardGates: evaluateHardGates(passingGates),
 		overall: { challengerOnly: 8, incumbentOnly: 0, pValue: 0.001 },
-		arms: [],
+		arms: exactArmComparisons,
 		...overrides,
 	};
 }
 
 describe("winner selection", () => {
+	it("requires exactly the three unique campaign arms and integer counts", () => {
+		const malformed = [
+			candidate("empty-arms", { arms: [] }),
+			candidate("missing-arm", { arms: exactArmComparisons.slice(0, 2) }),
+			candidate("duplicate-arm", { arms: [exactArmComparisons[0]!, exactArmComparisons[0]!, exactArmComparisons[2]!] }),
+			candidate("malformed-arm", { arms: [{ ...exactArmComparisons[0]!, arm: "unknown" }, ...exactArmComparisons.slice(1)] as unknown as SelectionCandidate["arms"] }),
+			candidate("negative-count", { wrong: -1 }),
+			candidate("fractional-count", { correct: 10.5 }),
+			candidate("fractional-discordance", { overall: { challengerOnly: 1.5, incumbentOnly: 0, pValue: 0.5 } }),
+		];
+		for (const challenger of malformed) {
+			expect(selectWinner({ incumbent: candidate("incumbent"), challengers: [challenger] }), challenger.pairId).toMatchObject({
+				ok: false,
+				error: { kind: "statistics" },
+			});
+		}
+	});
+
+	it("treats response-shape failures as compatibility hard-gate failures", () => {
+		const result = evaluateHardGates({
+			...passingGates,
+			failureCounts: { ...passingGates.failureCounts, "response-shape": 18 },
+		});
+		expect(result).toEqual({
+			passed: false,
+			failures: ["response-shape"],
+			requestLimitMs: 90_000,
+		});
+	});
+
 	it("returns a typed failure for sparse challenger input", () => {
 		const sparseChallengers = new Array<SelectionCandidate>(1);
 		expect(selectWinner({ incumbent: candidate("incumbent"), challengers: sparseChallengers })).toMatchObject({
@@ -219,7 +258,9 @@ describe("winner selection", () => {
 			incumbent: candidate("incumbent"),
 			challengers: [
 				candidate("regresses-selected", {
-					arms: [{ arm: "selected", challengerOnly: 0, incumbentOnly: 6, pValue: 0.03125 }],
+					arms: exactArmComparisons.map((arm) => arm.arm === "selected"
+						? { ...arm, challengerOnly: 0, incumbentOnly: 6, pValue: 0.03125 }
+						: arm),
 				}),
 			],
 		});

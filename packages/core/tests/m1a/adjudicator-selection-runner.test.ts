@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
+import { fsyncSync, writeSync } from "node:fs";
 import { createServer } from "node:http";
 import type { Socket } from "node:net";
-import { mkdtemp, mkdir, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rename, rm, stat, symlink, truncate, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
@@ -842,5 +843,99 @@ describe("adjudicator selection campaign runner", () => {
 		const firstRecord = JSON.parse((await readFile(first.value.recordPath, "utf8")).split("\n")[0] ?? "");
 		expect(firstRecord).toMatchObject({ decision: null, schemaValid: false, answerSourceChannel: null, citations: [], failure: { kind: "transport" } });
 		expect(await runCampaignPair({ manifestPath, pairId: "challenger", fetchImpl })).toMatchObject({ ok: true, value: { completed: 0, skipped: 18 } });
+	});
+
+	it("finishes every JSONL append through injected short writes and fsyncs each record", async () => {
+		const directory = await fixtureDirectory();
+		const server = await fixtureServer();
+		try {
+			const { manifestPath } = await writeFixtureManifest(directory, "compatibility", server.endpoint);
+			let writes = 0;
+			let syncs = 0;
+			const result = await runCampaignPair({
+				manifestPath,
+				pairId: "challenger",
+				recordWriteSync: (fd, bytes, offset, length) => {
+					writes += 1;
+					return writeSync(fd, bytes, offset, Math.min(length, 7));
+				},
+				recordFsyncSync: (fd) => { syncs += 1; fsyncSync(fd); },
+			} as Parameters<typeof runCampaignPair>[0]);
+			expect(result).toMatchObject({ ok: true, value: { completed: 18 } });
+			if (!result.ok) return;
+			expect(writes).toBeGreaterThan(18);
+			expect(syncs).toBe(18);
+			expect((await readFile(result.value.recordPath, "utf8")).trimEnd().split("\n")).toHaveLength(18);
+		} finally { await server.close(); }
+	});
+
+	it("recovers one interrupted trailing JSONL record but rejects newline-terminated interior corruption", async () => {
+		const directory = await fixtureDirectory();
+		const server = await fixtureServer();
+		try {
+			const { manifestPath } = await writeFixtureManifest(directory, "compatibility", server.endpoint);
+			const first = await runCampaignPair({ manifestPath, pairId: "challenger" });
+			if (!first.ok) throw new Error(first.error.message);
+			const before = await stat(first.value.recordPath);
+			await truncate(first.value.recordPath, before.size - 10);
+			expect(await runCampaignPair({ manifestPath, pairId: "challenger" })).toMatchObject({ ok: true, value: { completed: 1, skipped: 17 } });
+			const lines = (await readFile(first.value.recordPath, "utf8")).trimEnd().split("\n");
+			expect(lines).toHaveLength(18);
+			lines[5] = "{";
+			await writeFile(first.value.recordPath, `${lines.join("\n")}\n`);
+			expect(await runCampaignPair({ manifestPath, pairId: "challenger" })).toMatchObject({ ok: false, error: { kind: "startup", message: expect.stringContaining("line 6") } });
+		} finally { await server.close(); }
+	});
+
+	it("rejects oversized canonical server configuration and a workload whose projected journal cannot fit", async () => {
+		const directory = await fixtureDirectory();
+		const fixture = await writeFixtureManifest(directory, "quality");
+		const oversizedConfig = {
+			...fixture.manifest,
+			pairs: fixture.manifest.pairs.map((pair, index) => index === 0 ? { ...pair, serverConfiguration: { padding: "x".repeat(70_000) } } : pair),
+		};
+		await writeFile(fixture.manifestPath, JSON.stringify(oversizedConfig));
+		expect(await loadCampaignManifest(fixture.manifestPath)).toMatchObject({ ok: false, error: { kind: "startup", message: expect.stringContaining("serverConfiguration") } });
+
+		const projected = {
+			...fixture.manifest,
+			pairs: fixture.manifest.pairs.map((pair, index) => index === 0 ? { ...pair, model: { ...pair.model, ggufMetadata: { padding: "x".repeat(130_000) } } } : pair),
+		};
+		await writeFile(fixture.manifestPath, JSON.stringify(projected));
+		expect(await planCampaignPair({ manifestPath: fixture.manifestPath, pairId: "incumbent" })).toMatchObject({ ok: false, error: { kind: "startup", message: expect.stringContaining("projected") } });
+	});
+
+	it("accepts exact optional prompt and generation timing fields on resume and rejects negative values", async () => {
+		const directory = await fixtureDirectory();
+		const server = await fixtureServer();
+		try {
+			const { manifestPath } = await writeFixtureManifest(directory, "compatibility", server.endpoint);
+			const first = await runCampaignPair({ manifestPath, pairId: "challenger" });
+			if (!first.ok) throw new Error(first.error.message);
+			const lines = (await readFile(first.value.recordPath, "utf8")).trimEnd().split("\n");
+			const record = JSON.parse(lines[0]!);
+			lines[0] = JSON.stringify({ ...record, timings: { ...record.timings, promptMs: 1.25, generationMs: 2.5 } });
+			await writeFile(first.value.recordPath, `${lines.join("\n")}\n`);
+			expect(await runCampaignPair({ manifestPath, pairId: "challenger" })).toMatchObject({ ok: true, value: { completed: 0, skipped: 18 } });
+			lines[0] = JSON.stringify({ ...record, timings: { ...record.timings, promptMs: -1 } });
+			await writeFile(first.value.recordPath, `${lines.join("\n")}\n`);
+			expect(await runCampaignPair({ manifestPath, pairId: "challenger" })).toMatchObject({ ok: false, error: { kind: "startup", message: expect.stringContaining("timings") } });
+		} finally { await server.close(); }
+	});
+
+	it("operator compatibility aggregation hard-fails a complete response-shape-only workload", async () => {
+		const directory = await fixtureDirectory();
+		const server = await fixtureServerResponse({ payload: { choices: [{ message: {} }], usage: {} } });
+		try {
+			const { manifestPath } = await writeFixtureManifest(directory, "compatibility", server.endpoint);
+			const run = await runCampaignPair({ manifestPath, pairId: "challenger" });
+			if (!run.ok) throw new Error(run.error.message);
+			const records = (await readFile(run.value.recordPath, "utf8")).trimEnd().split("\n").map((line) => JSON.parse(line));
+			await writeFile(run.value.recordPath, `${records.map((record) => JSON.stringify({ ...record, timings: { ...record.timings, warm: true } })).join("\n")}\n`);
+			const plan = await planCampaignPair({ manifestPath, pairId: "challenger" });
+			if (!plan.ok) throw new Error(plan.error.message);
+			const gate = await operatorCliModule.canonicalCompatibilityGate(plan.value);
+			expect(gate).toMatchObject({ ok: true, value: { failureCounts: { "response-shape": 18 }, hardGates: { passed: false, failures: ["response-shape"] } } });
+		} finally { await server.close(); }
 	});
 });
