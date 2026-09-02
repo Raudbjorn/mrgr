@@ -7,7 +7,7 @@ import { validateDecision } from "./decision.js";
 import { buildCampaignMessages, type CampaignTriple } from "./prompts.js";
 import { normalizeResponse } from "./response.js";
 import { parseSourceTags } from "./source-tags.js";
-import { CAMPAIGN_ARMS, type CacheConfig, type CampaignArm, type CampaignCallRecord, type ModelIdentity, type Result, type RuntimeIdentity, type TypedFailure } from "./types.js";
+import { CAMPAIGN_ARMS, type CacheConfig, type CampaignArm, type CampaignCallRecord, type FailureKind, type ModelIdentity, type Result, type RuntimeIdentity, type TypedFailure } from "./types.js";
 
 const SHA256 = /^[a-f0-9]{64}$/;
 const GIT_SHA = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
@@ -16,6 +16,19 @@ const ARMS: readonly CampaignArm[] = CAMPAIGN_ARMS;
 const MAX_RESPONSE_BYTES = 1_048_576;
 const PINNED_RUNTIME_COMMIT = "ca41ef399ad791c53e17c5bccc92aa5663287bf4";
 const SECRET_KEY = /(?:api[-_]?key|authorization|password|secret|(?:access|auth|bearer|id|refresh|session)[-_]?token|(?:^|[-_])token(?:$|[-_]))/i;
+/** Exhaustive map: adding a Task 1 FailureKind requires an explicit resume policy. */
+const FAILURE_KINDS: Readonly<Record<FailureKind, true>> = {
+	startup: true,
+	transport: true,
+	timeout: true,
+	http: true,
+	"ambiguous-channel": true,
+	schema: true,
+	"fabricated-citation": true,
+	"response-shape": true,
+	statistics: true,
+};
+const RECORD_FAILURE_KINDS = new Set<FailureKind>(["transport", "timeout", "http", "ambiguous-channel", "schema", "fabricated-citation", "response-shape"]);
 
 export interface CampaignPair {
 	readonly pairId: string;
@@ -59,6 +72,8 @@ export interface RunCampaignPairOptions {
 	readonly dryRun?: boolean;
 	readonly allowNonLoopback?: boolean;
 	readonly fetchImpl?: typeof fetch;
+	/** Injectable only so lock recovery can be verified without host /proc state. */
+	readonly processIdentityReader?: ProcessIdentityReader;
 }
 
 export interface CampaignRunSummary {
@@ -72,6 +87,14 @@ interface LockOwner {
 	readonly pid: number;
 	readonly startTimeTicks: string;
 }
+
+/** The only safe outcomes when inspecting the owner of a PID lock. */
+export type ProcessIdentity =
+	| { readonly state: "absent" }
+	| { readonly state: "present"; readonly startTimeTicks: string }
+	| { readonly state: "unknown"; readonly message: string };
+
+export type ProcessIdentityReader = (pid: number) => ProcessIdentity;
 
 function failure(kind: TypedFailure["kind"], message: string, details?: Record<string, unknown>): Result<never> {
 	return { ok: false, error: { kind, message, ...(details === undefined ? {} : { details }) } };
@@ -328,10 +351,16 @@ function exactKeys(value: Record<string, unknown>, keys: readonly string[]): boo
 	return actual.length === keys.length && actual.every((key, index) => key === [...keys].sort()[index]);
 }
 
+function isFailureKind(value: unknown): value is FailureKind {
+	return typeof value === "string" && Object.prototype.hasOwnProperty.call(FAILURE_KINDS, value);
+}
+
 function isFailure(value: unknown): value is TypedFailure {
-	return isRecord(value) && exactKeys(value, value.details === undefined ? ["kind", "message"] : ["kind", "message", "details"]) &&
-		typeof value.kind === "string" && typeof value.message === "string" &&
-		(value.details === undefined || isRecord(value.details));
+	if (!isRecord(value) || !isFailureKind(value.kind) || typeof value.message !== "string" || value.message.trim() === "") return false;
+	if (value.kind === "fabricated-citation") {
+		return exactKeys(value, ["kind", "message", "details"]) && isRecord(value.details) && exactKeys(value.details, ["fabricated"]) && Array.isArray(value.details.fabricated) && value.details.fabricated.length > 0 && value.details.fabricated.every((identifier) => typeof identifier === "string" && identifier !== "");
+	}
+	return exactKeys(value, ["kind", "message"]);
 }
 
 function validateExistingRecord(value: unknown, plan: CampaignPlan, call: PlannedCall): Result<void> {
@@ -342,10 +371,24 @@ function validateExistingRecord(value: unknown, plan: CampaignPlan, call: Planne
 	if (!isRecord(value.timings) || !exactKeys(value.timings, ["totalMs", "warm"]) || typeof value.timings.totalMs !== "number" || !Number.isFinite(value.timings.totalMs) || value.timings.totalMs < 0 || typeof value.timings.warm !== "boolean") return failure("startup", "existing record has invalid timings");
 	if (!isRecord(value.tokens) || !exactKeys(value.tokens, ["input", "output"]) || typeof value.tokens.input !== "number" || !Number.isFinite(value.tokens.input) || value.tokens.input < 0 || typeof value.tokens.output !== "number" || !Number.isFinite(value.tokens.output) || value.tokens.output < 0) return failure("startup", "existing record has invalid tokens");
 	if (!Array.isArray(value.citations) || !value.citations.every((citation) => typeof citation === "string") || typeof value.schemaValid !== "boolean" || (value.answerSourceChannel !== null && value.answerSourceChannel !== "content" && value.answerSourceChannel !== "reasoning_content") || (value.failure !== null && !isFailure(value.failure))) return failure("startup", "existing record has invalid response fields");
-	if (value.decision !== null) {
-		const decision = validateDecision(value.decision);
-		if (!decision.ok) return failure("startup", "existing record has invalid decision");
+	const decision = value.decision === null ? null : validateDecision(value.decision);
+	if (decision !== null && !decision.ok) return failure("startup", "existing record has invalid decision");
+	if (decision !== null && canonicalJson(value.citations) !== canonicalJson(parseSourceTags(decision.value.reason))) return failure("startup", "existing record citations do not match its decision reason");
+	if (value.failure === null) {
+		if (decision === null || !value.schemaValid || value.answerSourceChannel === null) return failure("startup", "existing record has inconsistent decision schema validity");
+		return { ok: true, value: undefined };
 	}
+	if (!RECORD_FAILURE_KINDS.has(value.failure.kind)) return failure("startup", "existing record has an unsupported runner failure kind");
+	if (value.failure.kind === "fabricated-citation") {
+		if (decision === null || !value.schemaValid || value.answerSourceChannel === null) return failure("startup", "existing record has inconsistent fabricated-citation state");
+		const exposed = buildCampaignMessages(call.triple, call.arm).exposedIds;
+		const fabricated = value.citations.filter((citation) => !exposed.includes(citation));
+		if (fabricated.length === 0 || canonicalJson(fabricated) !== canonicalJson(value.failure.details?.fabricated)) return failure("startup", "existing record fabricated-citation details do not match citations");
+		return { ok: true, value: undefined };
+	}
+	if (decision !== null || value.schemaValid || value.citations.length !== 0) return failure("startup", "existing record has inconsistent failure decision state");
+	const channelAllowed = value.failure.kind === "schema" && value.answerSourceChannel === "content";
+	if (value.answerSourceChannel !== null && !channelAllowed) return failure("startup", "existing record has inconsistent failure response channel");
 	return { ok: true, value: undefined };
 }
 
@@ -377,14 +420,18 @@ function appendJsonl(recordPath: string, record: CampaignCallRecord): void {
 	try { writeSync(fd, JSON.stringify(record) + "\n", undefined, "utf8"); } finally { closeSync(fd); }
 }
 
-function processStartTimeTicks(pid: number): string | null {
+function readProcessIdentity(pid: number): ProcessIdentity {
 	try {
 		const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
 		const closingParen = stat.lastIndexOf(")");
-		if (closingParen === -1) return null;
+		if (closingParen === -1) return { state: "unknown", message: "process stat did not contain a command terminator" };
 		const startTimeTicks = stat.slice(closingParen + 1).trim().split(/\s+/)[19];
-		return startTimeTicks !== undefined && /^\d+$/.test(startTimeTicks) ? startTimeTicks : null;
-	} catch { return null; }
+		if (startTimeTicks === undefined || !/^\d+$/.test(startTimeTicks)) return { state: "unknown", message: "process stat did not contain valid start ticks" };
+		return { state: "present", startTimeTicks };
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return { state: "absent" };
+		return { state: "unknown", message: `could not read process identity: ${(error as Error).message}` };
+	}
 }
 
 function lockOwnerFromFile(lockPath: string): LockOwner | null {
@@ -395,10 +442,10 @@ function lockOwnerFromFile(lockPath: string): LockOwner | null {
 	} catch { return null; }
 }
 
-function acquireLock(lockPath: string): Result<number> {
-	const selfStartTimeTicks = processStartTimeTicks(process.pid);
-	if (selfStartTimeTicks === null) return failure("startup", "could not determine process start identity for campaign lock");
-	const owner: LockOwner = { pid: process.pid, startTimeTicks: selfStartTimeTicks };
+function acquireLock(lockPath: string, processIdentityReader: ProcessIdentityReader): Result<number> {
+	const self = processIdentityReader(process.pid);
+	if (self.state !== "present") return failure("startup", "could not determine process start identity for campaign lock");
+	const owner: LockOwner = { pid: process.pid, startTimeTicks: self.startTimeTicks };
 	for (let attempt = 0; attempt < 2; attempt += 1) {
 		try {
 			const fd = openSync(lockPath, "wx", 0o600);
@@ -409,7 +456,9 @@ function acquireLock(lockPath: string): Result<number> {
 			if ((error as NodeJS.ErrnoException).code !== "EEXIST") return failure("startup", `could not acquire campaign lock: ${(error as Error).message}`);
 			const recorded = lockOwnerFromFile(lockPath);
 			if (recorded === null) return failure("startup", "campaign lock has invalid ownership metadata; refusing to steal it");
-			if (processStartTimeTicks(recorded.pid) === recorded.startTimeTicks) return failure("startup", `campaign pair is already locked by live pid ${recorded.pid}`);
+			const observed = processIdentityReader(recorded.pid);
+			if (observed.state === "present" && observed.startTimeTicks === recorded.startTimeTicks) return failure("startup", `campaign pair is already locked by live pid ${recorded.pid}`);
+			if (observed.state === "unknown") return failure("startup", "campaign lock owner identity is unknown; refusing to steal it");
 			const confirmed = lockOwnerFromFile(lockPath);
 			if (confirmed === null || confirmed.pid !== recorded.pid || confirmed.startTimeTicks !== recorded.startTimeTicks) return failure("startup", "campaign lock changed during stale-lock recovery; refusing to steal it");
 			try { unlinkSync(lockPath); } catch (unlinkError) { return failure("startup", `could not remove proven-stale campaign lock: ${(unlinkError as Error).message}`); }
@@ -516,7 +565,7 @@ export async function runCampaignPair(options: RunCampaignPairOptions): Promise<
 	if (options.dryRun === true) return { ok: true, value: { planned: plan.calls.length, completed: 0, skipped: 0, recordPath } };
 	try { await mkdir(dirname(recordPath), { recursive: true }); } catch (error) { return failure("startup", `could not create campaign records directory: ${(error as Error).message}`); }
 	const lockPath = `${recordPath}.lock`;
-	const lock = acquireLock(lockPath);
+	const lock = acquireLock(lockPath, options.processIdentityReader ?? readProcessIdentity);
 	if (!lock.ok) return lock;
 	try {
 		const existing = readExistingKeys(recordPath, plan);

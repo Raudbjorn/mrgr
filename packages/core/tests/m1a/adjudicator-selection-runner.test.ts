@@ -357,6 +357,40 @@ describe("adjudicator selection campaign runner", () => {
 		}
 	});
 
+	it("rejects an unknown failure kind before skipping a resumed row", async () => {
+		const directory = await fixtureDirectory();
+		const server = await fixtureServer();
+		try {
+			const { manifestPath } = await writeFixtureManifest(directory, "compatibility", server.endpoint);
+			const first = await runCampaignPair({ manifestPath, pairId: "challenger" });
+			if (!first.ok) throw new Error(first.error.message);
+			const records = (await readFile(first.value.recordPath, "utf8")).trimEnd().split("\n").map((line) => JSON.parse(line));
+			records[0].failure = { kind: "invented-failure", message: "not part of the contract" };
+			await writeFile(first.value.recordPath, records.map((record) => JSON.stringify(record)).join("\n") + "\n");
+
+			expect(await runCampaignPair({ manifestPath, pairId: "challenger" })).toMatchObject({ ok: false, error: { kind: "startup", message: "existing record has invalid response fields" } });
+		} finally {
+			await server.close();
+		}
+	});
+
+	it("rejects schema-valid rows that omit their decision", async () => {
+		const directory = await fixtureDirectory();
+		const server = await fixtureServer();
+		try {
+			const { manifestPath } = await writeFixtureManifest(directory, "compatibility", server.endpoint);
+			const first = await runCampaignPair({ manifestPath, pairId: "challenger" });
+			if (!first.ok) throw new Error(first.error.message);
+			const records = (await readFile(first.value.recordPath, "utf8")).trimEnd().split("\n").map((line) => JSON.parse(line));
+			records[0].decision = null;
+			await writeFile(first.value.recordPath, records.map((record) => JSON.stringify(record)).join("\n") + "\n");
+
+			expect(await runCampaignPair({ manifestPath, pairId: "challenger" })).toMatchObject({ ok: false, error: { kind: "startup", message: "existing record has inconsistent decision schema validity" } });
+		} finally {
+			await server.close();
+		}
+	});
+
 	it("recovers a lock only when its recorded process is provably stale", async () => {
 		const directory = await fixtureDirectory();
 		const server = await fixtureServer();
@@ -384,6 +418,52 @@ describe("adjudicator selection campaign runner", () => {
 		const result = await runCampaignPair({ manifestPath, pairId: "challenger" });
 
 		expect(result).toMatchObject({ ok: false, error: { kind: "startup", message: `campaign pair is already locked by live pid ${process.pid}` } });
+	});
+
+	it("fails closed when the stale-lock owner identity cannot be read", async () => {
+		const directory = await fixtureDirectory();
+		const server = await fixtureServer();
+		try {
+			const { manifestPath } = await writeFixtureManifest(directory, "compatibility", server.endpoint);
+			await mkdir(join(directory, "records"), { recursive: true });
+			const lockPath = join(directory, "records", "challenger.jsonl.lock");
+			await writeFile(lockPath, JSON.stringify({ pid: 42, startTimeTicks: "100" }) + "\n");
+			const processIdentityReader = (pid: number) => pid === process.pid
+				? { state: "present" as const, startTimeTicks: "self" }
+				: { state: "unknown" as const, message: "fixture permission denied" };
+
+			const result = await runCampaignPair({ manifestPath, pairId: "challenger", processIdentityReader });
+
+			expect(result).toMatchObject({ ok: false, error: { kind: "startup", message: "campaign lock owner identity is unknown; refusing to steal it" } });
+			expect(await readFile(lockPath, "utf8")).toBe(JSON.stringify({ pid: 42, startTimeTicks: "100" }) + "\n");
+		} finally {
+			await server.close();
+		}
+	});
+
+	it("recovers locks only for an absent owner or a reused PID", async () => {
+		const server = await fixtureServer();
+		try {
+			for (const observedOwner of [
+				{ state: "absent" as const },
+				{ state: "present" as const, startTimeTicks: "200" },
+			]) {
+				const directory = await fixtureDirectory();
+				const { manifestPath } = await writeFixtureManifest(directory, "compatibility", server.endpoint);
+				await mkdir(join(directory, "records"), { recursive: true });
+				await writeFile(join(directory, "records", "challenger.jsonl.lock"), JSON.stringify({ pid: 42, startTimeTicks: "100" }) + "\n");
+				const processIdentityReader = (pid: number) => pid === process.pid
+					? { state: "present" as const, startTimeTicks: "self-start" }
+					: observedOwner;
+
+				const result = await runCampaignPair({ manifestPath, pairId: "challenger", processIdentityReader });
+
+				if (!result.ok) throw new Error(result.error.message);
+				expect(result).toMatchObject({ ok: true, value: { completed: 18 } });
+			}
+		} finally {
+			await server.close();
+		}
 	});
 
 	it("rejects a secret-like key anywhere in the raw manifest and invalid merge SHAs", async () => {
@@ -425,6 +505,7 @@ describe("adjudicator selection campaign runner", () => {
 			const records = (await readFile(result.value.recordPath, "utf8")).trimEnd().split("\n").map((line) => JSON.parse(line));
 			expect(records).toHaveLength(18);
 			expect(records[0]).toMatchObject({ tripleId: expect.any(String), arm: "hunk-only", repeat: 1, decision: null, schemaValid: false, answerSourceChannel: null, failure: { kind: "http", message: "HTTP 503" } });
+			expect(await runCampaignPair({ manifestPath, pairId: "challenger" })).toMatchObject({ ok: true, value: { completed: 0, skipped: 18 } });
 		} finally {
 			await server.close();
 		}
@@ -444,6 +525,7 @@ describe("adjudicator selection campaign runner", () => {
 			const records = (await readFile(result.value.recordPath, "utf8")).trimEnd().split("\n").map((line) => JSON.parse(line));
 			expect(records).toHaveLength(18);
 			expect(records.every((record) => record.failure?.kind === "timeout")).toBe(true);
+			expect(await runCampaignPair({ manifestPath, pairId: "challenger" })).toMatchObject({ ok: true, value: { completed: 0, skipped: 18 } });
 		} finally {
 			await server.close();
 		}
@@ -479,8 +561,64 @@ describe("adjudicator selection campaign runner", () => {
 				decision: { decision: "keep_ours" }, schemaValid: true, answerSourceChannel: "reasoning_content", citations: ["not-exposed"],
 				failure: { kind: "fabricated-citation" },
 			});
+			expect(await runCampaignPair({ manifestPath, pairId: "challenger" })).toMatchObject({ ok: true, value: { completed: 0, skipped: 18 } });
 		} finally {
 			await reasoningServer.close();
 		}
+	});
+
+	it("resumes every remaining coherent response state the runner emits", async () => {
+		const cases: ReadonlyArray<{ name: string; payload: unknown; expected: Record<string, unknown> }> = [
+			{
+				name: "a valid reasoning-channel decision",
+				payload: { choices: [{ message: { reasoning_content: 'analysis {"decision":"keep_ours","reason":"fixture response"}' } }], usage: {} },
+				expected: { decision: { decision: "keep_ours" }, schemaValid: true, answerSourceChannel: "reasoning_content", citations: [], failure: null },
+			},
+			{
+				name: "a schema-invalid content response",
+				payload: { choices: [{ message: { content: '{"decision":"not-a-decision","reason":"fixture response"}' } }], usage: {} },
+				expected: { decision: null, schemaValid: false, answerSourceChannel: "content", citations: [], failure: { kind: "schema" } },
+			},
+			{
+				name: "a schema-invalid reasoning response",
+				payload: { choices: [{ message: { reasoning_content: "analysis without a decision" } }], usage: {} },
+				expected: { decision: null, schemaValid: false, answerSourceChannel: null, citations: [], failure: { kind: "schema" } },
+			},
+			{
+				name: "an ambiguous reasoning response",
+				payload: { choices: [{ message: { reasoning_content: '{"decision":"keep_ours","reason":"one"} {"decision":"keep_theirs","reason":"two"}' } }], usage: {} },
+				expected: { decision: null, schemaValid: false, answerSourceChannel: null, citations: [], failure: { kind: "ambiguous-channel" } },
+			},
+			{
+				name: "a response-shape failure",
+				payload: { choices: [{ message: {} }], usage: {} },
+				expected: { decision: null, schemaValid: false, answerSourceChannel: null, citations: [], failure: { kind: "response-shape" } },
+			},
+		];
+		for (const testCase of cases) {
+			const directory = await fixtureDirectory();
+			const server = await fixtureServerResponse({ payload: testCase.payload });
+			try {
+				const { manifestPath } = await writeFixtureManifest(directory, "compatibility", server.endpoint);
+				const first = await runCampaignPair({ manifestPath, pairId: "challenger" });
+				expect(first, testCase.name).toMatchObject({ ok: true, value: { completed: 18 } });
+				if (!first.ok) continue;
+				const firstRecord = JSON.parse((await readFile(first.value.recordPath, "utf8")).split("\n")[0] ?? "");
+				expect(firstRecord, testCase.name).toMatchObject(testCase.expected);
+				expect(await runCampaignPair({ manifestPath, pairId: "challenger" }), testCase.name).toMatchObject({ ok: true, value: { completed: 0, skipped: 18 } });
+			} finally {
+				await server.close();
+			}
+		}
+
+		const directory = await fixtureDirectory();
+		const { manifestPath } = await writeFixtureManifest(directory, "compatibility");
+		const fetchImpl: typeof fetch = async () => { throw new Error("fixture transport failure"); };
+		const first = await runCampaignPair({ manifestPath, pairId: "challenger", fetchImpl });
+		expect(first).toMatchObject({ ok: true, value: { completed: 18 } });
+		if (!first.ok) return;
+		const firstRecord = JSON.parse((await readFile(first.value.recordPath, "utf8")).split("\n")[0] ?? "");
+		expect(firstRecord).toMatchObject({ decision: null, schemaValid: false, answerSourceChannel: null, citations: [], failure: { kind: "transport" } });
+		expect(await runCampaignPair({ manifestPath, pairId: "challenger", fetchImpl })).toMatchObject({ ok: true, value: { completed: 0, skipped: 18 } });
 	});
 });

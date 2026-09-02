@@ -67,3 +67,33 @@ The focused suite covers exact deterministic plans, dry-run, request body/schema
 
 - The PID/start-tick lock protocol is Linux `/proc` based; no cross-platform advisory-lock implementation was added because Node 22 exposes no built-in `flock` API and no native dependency was introduced.
 - Fixture servers prove request cancellation and JSONL behavior only; no isolated runtime, model, or backend was started.
+
+## Fix round 2: coherent resume states and fail-closed `/proc`
+
+### Delivered
+
+- Resume validation now uses an exhaustive `FailureKind` map, accepts only the runner-emittable failure subset, requires nonempty failure messages, and permits `details` only for the exact fabricated-citation shape `{ fabricated: string[] }`.
+- Existing rows must now describe a coherent state before they can be skipped: a non-failure requires a schema-valid decision, reason, matching citations, and an answer channel; fabricated citation failures retain that valid decision/channel and verify the exact fabricated identifier list; every other emitted failure has no decision, no citations, and no schema-valid claim (with content-schema failure as the one channel-bearing failure case).
+- PID inspection is now explicitly `absent`, `present(start ticks)`, or `unknown`. Lock recovery removes a lock only for proven absence or a different start tick (PID reuse); permission, transient-read, and parse uncertainty refuse the lock and leave it in place.
+- Added an injectable process-identity reader for deterministic lock tests. Fixture-server resume tests cover content/reasoning success, HTTP, timeout, transport, both schema failure shapes, ambiguous reasoning, response-shape, and fabricated-citation records.
+
+### RED/GREEN evidence
+
+| Cycle | RED | GREEN |
+|---|---|---|
+| Unknown failure and contradictory row | New resumed-row regressions exposed that the prior validator accepted arbitrary failure kind/details and a schema-valid row with `decision: null`. | Resume rejects the unknown kind before skip and rejects `schemaValid: true` without a decision; all runner-emitted state combinations resume successfully. |
+| `/proc` uncertainty | With a fixture identity reader returning `unknown` for an existing lock owner, the prior lock code treated it like absence and recovered the lock; the focused suite failed (expected refusal, received success). | The same test returns `campaign lock owner identity is unknown; refusing to steal it`, verifies that the original lock remains, and explicit absent/PID-reuse fixtures both recover successfully. |
+
+### Fix-round verification
+
+| Command | Result |
+|---|---|
+| `pnpm --filter @mrgr/core exec vitest run tests/m1a/adjudicator-selection-runner.test.ts` | Pass: 21 tests. |
+| `pnpm typecheck` | Pass. |
+| `pnpm test` | Pass: 30 files, 341 tests. |
+| `git diff --check` | Pass. |
+
+### Not claimed for fix round 2
+
+- The Linux `/proc` implementation has not been exercised on a host where `/proc` access is denied; that condition is covered through the injected identity reader and is deliberately fail-closed.
+- No live model, runtime, GPU backend, or real campaign corpus was used. The fixture servers validate runner transport, persisted-record, and lock semantics only.
