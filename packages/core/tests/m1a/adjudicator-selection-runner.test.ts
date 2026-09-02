@@ -69,7 +69,7 @@ async function writeFixtureManifest(
 			endpoint,
 			model: { name: `${pairId}-model`, sha256: "a".repeat(64), ggufQuant: "Q4_K_M", ggufMetadata: { architecture: "fixture" } },
 			runtime: {
-				repository: "https://example.invalid/runtime",
+				repository: "https://github.com/Raudbjorn/ggml-llama.cpp",
 				commit: "ca41ef399ad791c53e17c5bccc92aa5663287bf4",
 				build: "fixture-build",
 				backend: "vulkan",
@@ -368,7 +368,7 @@ describe("adjudicator selection campaign runner", () => {
 			const records = (await readFile(first.value.recordPath, "utf8")).trimEnd().split("\n").map((line) => JSON.parse(line));
 			expect(records[0]).toMatchObject({
 				model: { name: "challenger-model", sha256: "a".repeat(64), ggufQuant: "Q4_K_M", ggufMetadata: { architecture: "fixture" } },
-				runtime: { repository: "https://example.invalid/runtime", commit: "ca41ef399ad791c53e17c5bccc92aa5663287bf4", build: "fixture-build", backend: "vulkan" },
+				runtime: { repository: "https://github.com/Raudbjorn/ggml-llama.cpp", commit: "ca41ef399ad791c53e17c5bccc92aa5663287bf4", build: "fixture-build", backend: "vulkan" },
 				cache: { keyType: "q8_0", valueType: "f16" },
 			});
 			expect(JSON.stringify(records[0])).not.toContain("must-not-persist");

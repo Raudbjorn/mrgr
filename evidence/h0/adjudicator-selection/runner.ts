@@ -18,7 +18,8 @@ export const CAMPAIGN_MANIFEST_MAX_BYTES = 1_048_576;
 export const CAMPAIGN_DECISION_SCHEMA_MAX_BYTES = 1_048_576;
 export const CAMPAIGN_CORPUS_MAX_BYTES = 134_217_728;
 export const CAMPAIGN_RECORDS_MAX_BYTES = 33_554_432;
-const PINNED_RUNTIME_COMMIT = "ca41ef399ad791c53e17c5bccc92aa5663287bf4";
+export const PINNED_RUNTIME_REPOSITORY = "https://github.com/Raudbjorn/ggml-llama.cpp";
+export const PINNED_RUNTIME_COMMIT = "ca41ef399ad791c53e17c5bccc92aa5663287bf4";
 const SECRET_KEY = /(?:api[-_]?key|authorization|password|secret|(?:access|auth|bearer|id|refresh|session)[-_]?token|(?:^|[-_])token(?:$|[-_]))/i;
 /** Exhaustive map: adding a Task 1 FailureKind requires an explicit resume policy. */
 const FAILURE_KINDS: Readonly<Record<FailureKind, true>> = {
@@ -43,6 +44,13 @@ export interface CampaignPair {
 	readonly serverConfiguration: Readonly<Record<string, unknown>>;
 }
 
+export interface CampaignSkippedPair {
+	readonly pairId: string;
+	readonly modelName: string;
+	readonly backend: string;
+	readonly reason: string;
+}
+
 export interface CampaignManifest {
 	readonly campaignId: string;
 	readonly stage: "compatibility" | "quality";
@@ -52,6 +60,8 @@ export interface CampaignManifest {
 	readonly postWarmupRequestLimitMs: number;
 	readonly incumbentPairId: string;
 	readonly pairs: readonly CampaignPair[];
+	/** Explicit unsupported/unavailable matrix rows; never executable. */
+	readonly skippedPairs?: readonly CampaignSkippedPair[];
 }
 
 export interface PlannedCall {
@@ -234,7 +244,7 @@ export function validateCampaignManifest(manifest: unknown, allowNonLoopback: bo
 		if (!["http:", "https:"].includes(endpoint.protocol) || endpoint.username !== "" || endpoint.password !== "" || endpoint.search !== "" || endpoint.hash !== "") return failure("startup", `pair ${pair.pairId} endpoint must be a plain HTTP(S) URL`);
 		if (!allowNonLoopback && endpoint.hostname !== "127.0.0.1" && endpoint.hostname !== "[::1]") return failure("startup", `pair ${pair.pairId} endpoint must be loopback unless explicitly opted in`);
 		if (!isRecord(pair.model) || typeof pair.model.name !== "string" || pair.model.name === "" || !SHA256.test(typeof pair.model.sha256 === "string" ? pair.model.sha256 : "") || typeof pair.model.ggufQuant !== "string" || pair.model.ggufQuant === "" || !isRecord(pair.model.ggufMetadata)) return failure("startup", `pair ${pair.pairId} has incomplete model identity`);
-		if (!isRecord(pair.runtime) || typeof pair.runtime.repository !== "string" || pair.runtime.repository === "" || pair.runtime.commit !== PINNED_RUNTIME_COMMIT || typeof pair.runtime.build !== "string" || pair.runtime.build === "" || typeof pair.runtime.backend !== "string" || pair.runtime.backend === "" || pair.runtime.dirty !== false) return failure("startup", `pair ${pair.pairId} has dirty or incomplete runtime identity`);
+		if (!isRecord(pair.runtime) || pair.runtime.repository !== PINNED_RUNTIME_REPOSITORY || pair.runtime.commit !== PINNED_RUNTIME_COMMIT || typeof pair.runtime.build !== "string" || pair.runtime.build === "" || typeof pair.runtime.backend !== "string" || pair.runtime.backend === "" || pair.runtime.dirty !== false) return failure("startup", `pair ${pair.pairId} has dirty, unpinned, or incomplete runtime identity`);
 		if (!isRecord(pair.cache) || typeof pair.cache.keyType !== "string" || pair.cache.keyType === "" || typeof pair.cache.valueType !== "string" || pair.cache.valueType === "") return failure("startup", `pair ${pair.pairId} has incomplete cache identity`);
 		if (!isRecord(pair.serverConfiguration)) return failure("startup", `pair ${pair.pairId} serverConfiguration must be an object`);
 		pairs.push({
@@ -258,6 +268,17 @@ export function validateCampaignManifest(manifest: unknown, allowNonLoopback: bo
 		});
 	}
 	if (!ids.has(value.incumbentPairId)) return failure("startup", "manifest incumbentPairId must identify one of its pairs");
+	const skippedPairs: CampaignSkippedPair[] = [];
+	if (value.skippedPairs !== undefined) {
+		if (!Array.isArray(value.skippedPairs)) return failure("startup", "manifest skippedPairs must be an array");
+		for (const skipped of value.skippedPairs) {
+			if (!isRecord(skipped) || !exactKeys(skipped, ["pairId", "modelName", "backend", "reason"]) || typeof skipped.pairId !== "string" || !PAIR_ID.test(skipped.pairId) || ids.has(skipped.pairId) || typeof skipped.modelName !== "string" || skipped.modelName.trim() === "" || typeof skipped.backend !== "string" || skipped.backend.trim() === "" || typeof skipped.reason !== "string" || skipped.reason.trim() === "") {
+				return failure("startup", "manifest skipped pairs must have unique safe ids, model/backend identity, and a reason");
+			}
+			ids.add(skipped.pairId);
+			skippedPairs.push({ pairId: skipped.pairId, modelName: skipped.modelName, backend: skipped.backend, reason: skipped.reason });
+		}
+	}
 	return {
 		ok: true,
 		value: {
@@ -269,6 +290,7 @@ export function validateCampaignManifest(manifest: unknown, allowNonLoopback: bo
 			postWarmupRequestLimitMs: value.postWarmupRequestLimitMs,
 			incumbentPairId: value.incumbentPairId,
 			pairs,
+			...(value.skippedPairs === undefined ? {} : { skippedPairs }),
 		},
 	};
 }
@@ -371,6 +393,7 @@ export function campaignIdentityDigest(plan: CampaignPlan, call: PlannedCall): s
 			postWarmupRequestLimitMs: plan.manifest.postWarmupRequestLimitMs,
 			corpus: { path: plan.manifest.corpus.path, sha256: plan.manifest.corpus.sha256 },
 			decisionSchema: { path: plan.manifest.decisionSchema.path, sha256: plan.manifest.decisionSchema.sha256 },
+			...(plan.manifest.skippedPairs === undefined ? {} : { skippedPairs: plan.manifest.skippedPairs }),
 		},
 		pair: {
 			pairId: plan.pair.pairId,

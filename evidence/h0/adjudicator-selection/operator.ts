@@ -1,0 +1,549 @@
+import { spawn } from "node:child_process";
+import { open } from "node:fs/promises";
+import { isAbsolute, join } from "node:path";
+
+import { readBoundedCampaignFile, PINNED_RUNTIME_COMMIT, PINNED_RUNTIME_REPOSITORY } from "./runner.js";
+
+const OPERATOR_PLAN_MAX_BYTES = 1_048_576;
+const BACKENDS = ["sycl", "vulkan", "openvino-stateless"] as const;
+const BUILD_BACKENDS = ["sycl", "vulkan", "openvino"] as const;
+const REQUIRED_PREFLIGHTS = ["operation", "server"] as const;
+const GGUF_METADATA_READ_LIMIT_BYTES = 67_108_864;
+
+export type OperatorBackend = typeof BACKENDS[number];
+export type BuildBackend = typeof BUILD_BACKENDS[number];
+export type WorkflowPhase = "compatibility" | "quality" | "turbo4" | "turbo3";
+
+export interface OperatorFailure {
+	readonly kind: "operator-plan" | "usage" | "process" | "timeout" | "output-limit";
+	readonly message: string;
+	readonly details?: Readonly<Record<string, unknown>>;
+}
+
+export type OperatorResult<T> =
+	| { readonly ok: true; readonly value: T }
+	| { readonly ok: false; readonly error: OperatorFailure };
+
+export interface OperatorCandidate {
+	readonly candidateId: string;
+	readonly modelName: string;
+	readonly ggufQuant: string;
+	readonly ggufSource: string;
+	readonly incumbent: boolean;
+}
+
+export interface OperatorMatrixRow {
+	readonly pairId: string;
+	readonly candidateId: string;
+	readonly backend: OperatorBackend;
+	readonly disposition: "supported-after-preflight" | "conditional-after-preflight" | "skip";
+	readonly endpoint: string | null;
+	readonly requiredPreflights: readonly (typeof REQUIRED_PREFLIGHTS[number])[];
+	readonly reason: string;
+}
+
+export interface CachePhase {
+	readonly phase: "primary" | "turbo-1" | "turbo-2";
+	readonly keyType: string;
+	readonly valueType: string;
+}
+
+export interface OperatorPlan {
+	readonly formatVersion: 1;
+	readonly runtime: Readonly<{ repository: string; commit: string }>;
+	readonly candidates: readonly OperatorCandidate[];
+	readonly matrix: readonly OperatorMatrixRow[];
+	readonly cacheSequence: readonly CachePhase[];
+	readonly benchmark: Readonly<{
+		productionPromptTokenDepth: true;
+		ppTokens: 512;
+		tgTokens: 64;
+		warmRequests: number;
+		capture: readonly ["vramBytes", "ramKiB"];
+	}>;
+	readonly workflow: readonly ["source", "build", "model", "operation", "server", "performance", "compatibility", "quality", "winner", "turbo4", "turbo3"];
+}
+
+export interface CommandSpec {
+	readonly executable: string;
+	readonly args: readonly string[];
+	readonly cwd?: string;
+	readonly env?: Readonly<Record<string, string>>;
+	readonly stdin?: string;
+}
+
+export interface RuntimeBuildCommands {
+	readonly buildDirectory: string;
+	readonly sourceChecks: readonly CommandSpec[];
+	readonly configure: CommandSpec;
+	readonly build: CommandSpec;
+}
+
+export interface PairPreflightPlan {
+	readonly operation: CommandSpec;
+	readonly server: CommandSpec;
+	readonly tokenDepthEndpoint: string;
+	readonly benchmarks: readonly { readonly label: "production-pp" | "pp512" | "tg64-at-production-depth"; readonly command: CommandSpec }[];
+}
+
+interface ExpectedCandidate extends OperatorCandidate {}
+
+const EXPECTED_CANDIDATES: readonly ExpectedCandidate[] = [
+	{ candidateId: "incumbent-qwen3-coder-30b-a3b", modelName: "Qwen3-Coder-30B-A3B-Instruct-UD-Q3_K_XL", ggufQuant: "Q3_K_XL", ggufSource: "local-incumbent-pin", incumbent: true },
+	{ candidateId: "gpt-oss-20b", modelName: "gpt-oss-20b", ggufQuant: "Q4_K_M", ggufSource: "local-gpt-oss-20b-Q4_K_M", incumbent: false },
+	{ candidateId: "gemma-4-12b", modelName: "bartowski/gemma-4-12B-it", ggufQuant: "Q4_K_M", ggufSource: "bartowski/gemma-4-12B-it-GGUF", incumbent: false },
+	{ candidateId: "qwen3-14b-official", modelName: "Qwen/Qwen3-14B-GGUF", ggufQuant: "Q4_K_M", ggufSource: "Qwen/Qwen3-14B-GGUF", incumbent: false },
+];
+
+function failure(kind: OperatorFailure["kind"], message: string, details?: Readonly<Record<string, unknown>>): OperatorResult<never> {
+	return { ok: false, error: { kind, message, ...(details === undefined ? {} : { details }) } };
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function equalJson(left: unknown, right: unknown): boolean {
+	return JSON.stringify(left) === JSON.stringify(right);
+}
+
+function isPlainHttpLoopback(value: string): boolean {
+	try {
+		const url = new URL(value);
+		return url.protocol === "http:" &&
+			(url.hostname === "127.0.0.1" || url.hostname === "[::1]") &&
+			url.username === "" && url.password === "" && url.search === "" && url.hash === "" &&
+			(url.pathname === "/" || url.pathname === "");
+	} catch {
+		return false;
+	}
+}
+
+export function validateOperatorPlan(value: unknown): OperatorResult<OperatorPlan> {
+	if (!isRecord(value) || value.formatVersion !== 1) return failure("operator-plan", "operator plan formatVersion must be 1");
+	if (!isRecord(value.runtime) || value.runtime.repository !== PINNED_RUNTIME_REPOSITORY || value.runtime.commit !== PINNED_RUNTIME_COMMIT) {
+		return failure("operator-plan", "operator plan runtime repository and commit must match the supported pin");
+	}
+	if (!Array.isArray(value.candidates) || value.candidates.length !== EXPECTED_CANDIDATES.length) return failure("operator-plan", "operator plan must contain exactly four candidates");
+	for (const [index, expected] of EXPECTED_CANDIDATES.entries()) {
+		const candidate = value.candidates[index];
+		if (!isRecord(candidate) || !equalJson(candidate, expected)) return failure("operator-plan", `candidate ${index + 1} does not match the required ordered identity`);
+	}
+	if (!Array.isArray(value.matrix) || value.matrix.length !== EXPECTED_CANDIDATES.length * BACKENDS.length) return failure("operator-plan", "operator plan matrix must contain all twelve model/backend rows");
+	const rows: OperatorMatrixRow[] = [];
+	for (const [index, rawRow] of value.matrix.entries()) {
+		if (!isRecord(rawRow)) return failure("operator-plan", `matrix row ${index + 1} must be an object`);
+		const candidate = EXPECTED_CANDIDATES[Math.floor(index / BACKENDS.length)];
+		const backend = BACKENDS[index % BACKENDS.length];
+		if (candidate === undefined || backend === undefined || rawRow.candidateId !== candidate.candidateId || rawRow.backend !== backend || typeof rawRow.pairId !== "string" || !/^[a-z0-9][a-z0-9-]*$/.test(rawRow.pairId) || typeof rawRow.reason !== "string" || !Array.isArray(rawRow.requiredPreflights)) {
+			return failure("operator-plan", `matrix row ${index + 1} is not the required candidate/backend cell`);
+		}
+		const shouldSkip = backend === "openvino-stateless" && (candidate.candidateId === "incumbent-qwen3-coder-30b-a3b" || candidate.candidateId === "gpt-oss-20b");
+		const shouldBeConditional = backend === "openvino-stateless" && !shouldSkip;
+		const expectedDisposition = shouldSkip ? "skip" : shouldBeConditional ? "conditional-after-preflight" : "supported-after-preflight";
+		if (rawRow.disposition !== expectedDisposition) return failure("operator-plan", `matrix row ${rawRow.pairId} has the wrong disposition`);
+		if (shouldSkip) {
+			if (rawRow.endpoint !== null || rawRow.requiredPreflights.length !== 0 || rawRow.reason.trim() === "") return failure("operator-plan", `skipped row ${rawRow.pairId} must have no endpoint and an explicit reason`);
+		} else {
+			if (typeof rawRow.endpoint !== "string" || !isPlainHttpLoopback(rawRow.endpoint) || !equalJson(rawRow.requiredPreflights, REQUIRED_PREFLIGHTS)) return failure("operator-plan", `runnable row ${rawRow.pairId} must require operation/server preflights at a plain loopback endpoint`);
+		}
+		rows.push(rawRow as unknown as OperatorMatrixRow);
+	}
+	const pairIds = new Set(rows.map((row) => row.pairId));
+	if (pairIds.size !== rows.length) return failure("operator-plan", "operator plan pair ids must be unique");
+	const expectedCacheSequence: readonly CachePhase[] = [
+		{ phase: "primary", keyType: "q8_0", valueType: "f16" },
+		{ phase: "turbo-1", keyType: "q8_0", valueType: "turbo4" },
+		{ phase: "turbo-2", keyType: "q8_0", valueType: "turbo3" },
+	];
+	if (!equalJson(value.cacheSequence, expectedCacheSequence)) return failure("operator-plan", "operator plan cache sequence must be primary, turbo4, then turbo3");
+	const expectedBenchmark = { productionPromptTokenDepth: true, ppTokens: 512, tgTokens: 64, warmRequests: 3, capture: ["vramBytes", "ramKiB"] };
+	if (!equalJson(value.benchmark, expectedBenchmark)) return failure("operator-plan", "operator plan benchmark contract is incomplete");
+	const expectedWorkflow = ["source", "build", "model", "operation", "server", "performance", "compatibility", "quality", "winner", "turbo4", "turbo3"];
+	if (!equalJson(value.workflow, expectedWorkflow)) return failure("operator-plan", "operator plan workflow gates are out of order");
+	return { ok: true, value: value as unknown as OperatorPlan };
+}
+
+export async function loadOperatorPlan(path: string): Promise<OperatorResult<OperatorPlan>> {
+	const bytes = await readBoundedCampaignFile(path, OPERATOR_PLAN_MAX_BYTES, "operator plan");
+	if (!bytes.ok) return failure("operator-plan", bytes.error.message, bytes.error.details);
+	let value: unknown;
+	try { value = JSON.parse(bytes.value.toString("utf8")); }
+	catch { return failure("operator-plan", "operator plan is not valid JSON"); }
+	return validateOperatorPlan(value);
+}
+
+export function buildRuntimeCommands(plan: OperatorPlan, options: {
+	readonly sourceRepository: string;
+	readonly buildRoot: string;
+	readonly backend: BuildBackend;
+	readonly jobs: number;
+}): OperatorResult<RuntimeBuildCommands> {
+	const validated = validateOperatorPlan(plan);
+	if (!validated.ok) return validated;
+	if (!isAbsolute(options.sourceRepository) || !isAbsolute(options.buildRoot)) return failure("usage", "source repository and build root must be absolute paths");
+	if (!BUILD_BACKENDS.includes(options.backend) || !Number.isInteger(options.jobs) || options.jobs < 1 || options.jobs > 64) return failure("usage", "backend must be sycl/vulkan/openvino and jobs must be an integer from 1 to 64");
+	const buildDirectory = join(options.buildRoot, `${options.backend}-release-${plan.runtime.commit.slice(0, 12)}`);
+	const enabled = {
+		sycl: options.backend === "sycl" ? "ON" : "OFF",
+		vulkan: options.backend === "vulkan" ? "ON" : "OFF",
+		openvino: options.backend === "openvino" ? "ON" : "OFF",
+	};
+	return {
+		ok: true,
+		value: {
+			buildDirectory,
+			sourceChecks: [
+				{ executable: "git", args: ["-C", options.sourceRepository, "remote", "get-url", "origin"] },
+				{ executable: "git", args: ["-C", options.sourceRepository, "rev-parse", "HEAD"] },
+				{ executable: "git", args: ["-C", options.sourceRepository, "status", "--porcelain=v1", "--untracked-files=all"] },
+			],
+			configure: {
+				executable: "cmake",
+				args: [
+					"-S", options.sourceRepository,
+					"-B", buildDirectory,
+					"-G", "Ninja",
+					"-DCMAKE_BUILD_TYPE=Release",
+					"-DBUILD_SHARED_LIBS=ON",
+					`-DGGML_SYCL=${enabled.sycl}`,
+					`-DGGML_VULKAN=${enabled.vulkan}`,
+					`-DGGML_OPENVINO=${enabled.openvino}`,
+					`-DGGML_SYCL_F16=${enabled.sycl}`,
+				],
+			},
+			build: {
+				executable: "cmake",
+				args: ["--build", buildDirectory, "--config", "Release", "--parallel", String(options.jobs), "--target", "llama-server", "llama-cli", "llama-bench", "llama-tokenize", "llama-gguf"],
+			},
+		},
+	};
+}
+
+function backendEnvironment(backend: OperatorBackend): Readonly<Record<string, string>> {
+	if (backend === "sycl") return { ONEAPI_DEVICE_SELECTOR: "level_zero:0" };
+	if (backend === "openvino-stateless") return { GGML_OPENVINO_DEVICE: "GPU", GGML_OPENVINO_STATEFUL_EXECUTION: "0" };
+	return {};
+}
+
+function validateIsolatedBinary(path: string, label: string): OperatorResult<string> {
+	if (!isAbsolute(path)) return failure("usage", `${label} must be an absolute path`);
+	if (path === "/usr/bin/llama-server" || path.startsWith("/usr/bin/llama-")) return failure("usage", `${label} must be an isolated build binary, not a system binary`);
+	return { ok: true, value: path };
+}
+
+function benchmarkCommand(binary: string, model: string, env: Readonly<Record<string, string>>, cache: Readonly<{ keyType: string; valueType: string }>, prompt: number, generation: number, depth: number): CommandSpec {
+	return {
+		executable: binary,
+		args: ["-m", model, "-ngl", "999", "-fa", "on", "-ctk", cache.keyType, "-ctv", cache.valueType, "-r", "3", "-o", "jsonl", "-p", String(prompt), "-n", String(generation), "-d", String(depth)],
+		env,
+	};
+}
+
+export function planPairPreflight(plan: OperatorPlan, options: {
+	readonly pairId: string;
+	readonly modelPath: string;
+	readonly cliBinary: string;
+	readonly serverBinary: string;
+	readonly benchBinary: string;
+	readonly endpoint: string;
+	readonly contextTokens: number;
+	readonly productionPromptDepth: number;
+	readonly cache?: Readonly<{ keyType: string; valueType: string }>;
+}): OperatorResult<PairPreflightPlan> {
+	const validated = validateOperatorPlan(plan);
+	if (!validated.ok) return validated;
+	const row = plan.matrix.find((candidate) => candidate.pairId === options.pairId);
+	if (row === undefined || row.disposition === "skip") return failure("usage", `pair ${options.pairId} is not a runnable matrix row`);
+	if (row.endpoint !== options.endpoint || !isPlainHttpLoopback(options.endpoint)) return failure("usage", `pair ${options.pairId} must use its declared loopback endpoint`);
+	if (!isAbsolute(options.modelPath)) return failure("usage", "model path must be absolute");
+	for (const [label, binary] of [["CLI binary", options.cliBinary], ["server binary", options.serverBinary], ["bench binary", options.benchBinary]] as const) {
+		const isolated = validateIsolatedBinary(binary, label);
+		if (!isolated.ok) return isolated;
+	}
+	if (!Number.isInteger(options.contextTokens) || options.contextTokens < 512 || !Number.isInteger(options.productionPromptDepth) || options.productionPromptDepth < 1 || options.productionPromptDepth + 512 > options.contextTokens) {
+		return failure("usage", "context tokens must cover tokenizer-derived production prompt depth plus 512 output tokens");
+	}
+	const cache = options.cache ?? { keyType: "q8_0", valueType: "f16" };
+	if (!plan.cacheSequence.some((entry) => entry.keyType === cache.keyType && entry.valueType === cache.valueType)) return failure("usage", "cache types are not a supported campaign phase");
+	const url = new URL(options.endpoint);
+	const env = backendEnvironment(row.backend);
+	const common = ["-m", options.modelPath, "-c", String(options.contextTokens), "-ngl", "999", "-ctk", cache.keyType, "-ctv", cache.valueType];
+	return {
+		ok: true,
+		value: {
+			operation: { executable: options.cliBinary, args: [...common, "-n", "1", "--seed", "12648431", "-p", "Reply with exactly OK."], env },
+			server: { executable: options.serverBinary, args: [...common, "--host", url.hostname === "[::1]" ? "::1" : url.hostname, "--port", url.port, "--jinja", "--no-webui"], env },
+			tokenDepthEndpoint: new URL("v1/chat/completions/input_tokens", options.endpoint.endsWith("/") ? options.endpoint : `${options.endpoint}/`).href,
+			benchmarks: [
+				{ label: "production-pp", command: benchmarkCommand(options.benchBinary, options.modelPath, env, cache, options.productionPromptDepth, 0, 0) },
+				{ label: "pp512", command: benchmarkCommand(options.benchBinary, options.modelPath, env, cache, 512, 0, 0) },
+				{ label: "tg64-at-production-depth", command: benchmarkCommand(options.benchBinary, options.modelPath, env, cache, 0, 64, options.productionPromptDepth) },
+			],
+		},
+	};
+}
+
+export function evaluateWorkflowGate(plan: OperatorPlan, state: {
+	readonly requestedPhase: WorkflowPhase;
+	readonly compatibilityPassed: boolean;
+	readonly primaryQualityComplete: boolean;
+	readonly winnerSelected: boolean;
+	readonly turbo4QualityComplete: boolean;
+}): OperatorResult<Readonly<{ cache: Readonly<{ keyType: string; valueType: string }> }>> {
+	const validated = validateOperatorPlan(plan);
+	if (!validated.ok) return validated;
+	if (state.requestedPhase === "quality" && !state.compatibilityPassed) return failure("usage", "quality is gated on a passing compatibility probe");
+	if ((state.requestedPhase === "turbo4" || state.requestedPhase === "turbo3") && (!state.compatibilityPassed || !state.primaryQualityComplete || !state.winnerSelected)) return failure("usage", "TurboQuant is gated on compatibility, full primary quality, and winner selection");
+	if (state.requestedPhase === "turbo3" && !state.turbo4QualityComplete) return failure("usage", "turbo3 is gated on a completed turbo4 full-quality run");
+	const phase = state.requestedPhase === "turbo4" ? "turbo-1" : state.requestedPhase === "turbo3" ? "turbo-2" : "primary";
+	const cache = plan.cacheSequence.find((entry) => entry.phase === phase);
+	if (cache === undefined) return failure("operator-plan", `cache phase ${phase} is missing`);
+	return { ok: true, value: { cache: { keyType: cache.keyType, valueType: cache.valueType } } };
+}
+
+export function validateSourceCheckoutEvidence(plan: OperatorPlan, evidence: {
+	readonly origin: string;
+	readonly head: string;
+	readonly porcelain: string;
+}): OperatorResult<Readonly<{ repository: string; commit: string; dirty: false }>> {
+	const validated = validateOperatorPlan(plan);
+	if (!validated.ok) return validated;
+	if (evidence.origin.trim() !== plan.runtime.repository) return failure("process", "source checkout origin does not match the supported repository");
+	if (evidence.head.trim() !== plan.runtime.commit) return failure("process", "source checkout HEAD does not match the pinned commit");
+	if (evidence.porcelain.trim() !== "") return failure("process", "source checkout is dirty or contains untracked files");
+	return { ok: true, value: { repository: plan.runtime.repository, commit: plan.runtime.commit, dirty: false } };
+}
+
+export function validateRuntimeBuildEvidence(plan: OperatorPlan, evidence: {
+	readonly backend: BuildBackend;
+	readonly buildDirectory: string;
+	readonly cmakeCache: string;
+	readonly buildMetadata: string;
+	readonly binaries: readonly string[];
+	readonly versionOutput: string;
+	readonly linkedLibraries: string;
+}): OperatorResult<Readonly<{ backend: BuildBackend; buildDirectory: string; binaries: readonly string[] }>> {
+	const validated = validateOperatorPlan(plan);
+	if (!validated.ok) return validated;
+	if (!BUILD_BACKENDS.includes(evidence.backend) || !isAbsolute(evidence.buildDirectory)) return failure("process", "build evidence backend and directory are invalid");
+	const expectedDirectorySuffix = `${evidence.backend}-release-${plan.runtime.commit.slice(0, 12)}`;
+	if (!evidence.buildDirectory.endsWith(`/${expectedDirectorySuffix}`)) return failure("process", "build directory does not identify its isolated backend, Release mode, and pinned commit");
+	const expectedFlags: Readonly<Record<"sycl" | "vulkan" | "openvino", string>> = {
+		sycl: evidence.backend === "sycl" ? "ON" : "OFF",
+		vulkan: evidence.backend === "vulkan" ? "ON" : "OFF",
+		openvino: evidence.backend === "openvino" ? "ON" : "OFF",
+	};
+	const requiredCacheLines = [
+		"CMAKE_BUILD_TYPE:STRING=Release",
+		`GGML_SYCL:BOOL=${expectedFlags.sycl}`,
+		`GGML_VULKAN:BOOL=${expectedFlags.vulkan}`,
+		`GGML_OPENVINO:BOOL=${expectedFlags.openvino}`,
+	];
+	if (!requiredCacheLines.every((line) => evidence.cmakeCache.split(/\r?\n/).includes(line))) return failure("process", "CMake cache does not prove an isolated Release build with exactly one requested backend");
+	const expectedNames = ["llama-server", "llama-cli", "llama-bench", "llama-tokenize", "llama-gguf"];
+	if (evidence.binaries.length !== expectedNames.length || evidence.binaries.some((binary, index) => binary !== join(evidence.buildDirectory, "bin", expectedNames[index]!) || binary.startsWith("/usr/"))) {
+		return failure("process", "build evidence must name every expected binary inside the isolated build directory");
+	}
+	let buildMetadata: unknown;
+	try { buildMetadata = JSON.parse(evidence.buildMetadata); }
+	catch { return failure("process", "build metadata is not valid JSON"); }
+	if (!isRecord(buildMetadata) || buildMetadata.source_sha !== plan.runtime.commit) return failure("process", "generated build metadata does not contain the full pinned source commit");
+	if (evidence.versionOutput.trim() === "") return failure("process", "llama-server version output is empty");
+	if (/\bnot found\b/i.test(evidence.linkedLibraries)) return failure("process", "runtime library inspection contains an unresolved dependency");
+	const requiredLibrary = evidence.backend === "sycl" ? /libsycl\.so/i : evidence.backend === "vulkan" ? /libvulkan\.so/i : /libopenvino(?:_[a-z]+)?\.so/i;
+	if (!requiredLibrary.test(evidence.linkedLibraries)) return failure("process", `runtime library inspection does not prove the ${evidence.backend} backend linkage`);
+	const forbiddenLibraries = evidence.backend === "sycl"
+		? [/libvulkan\.so/i, /libopenvino(?:_[a-z]+)?\.so/i]
+		: evidence.backend === "vulkan"
+			? [/libsycl\.so/i, /libopenvino(?:_[a-z]+)?\.so/i]
+			: [/libsycl\.so/i, /libvulkan\.so/i];
+	if (forbiddenLibraries.some((pattern) => pattern.test(evidence.linkedLibraries))) return failure("process", "runtime library inspection links more than the requested campaign backend");
+	return { ok: true, value: { backend: evidence.backend, buildDirectory: evidence.buildDirectory, binaries: evidence.binaries } };
+}
+
+const MODEL_METADATA_NAME: Readonly<Record<string, string>> = {
+	"incumbent-qwen3-coder-30b-a3b": "Qwen3Coder30BA3B",
+	"gpt-oss-20b": "gpt-oss-20b",
+	"gemma-4-12b": "gemma-4-12B-it",
+	"qwen3-14b-official": "Qwen3-14B",
+};
+
+export function validateModelEvidence(plan: OperatorPlan, evidence: {
+	readonly candidateId: string;
+	readonly expectedSha256: string;
+	readonly actualSha256: string;
+	readonly metadataOutput: string;
+}): OperatorResult<Readonly<{ candidate: OperatorCandidate; sha256: string; metadataOutput: string }>> {
+	const validated = validateOperatorPlan(plan);
+	if (!validated.ok) return validated;
+	const candidate = plan.candidates.find((entry) => entry.candidateId === evidence.candidateId);
+	if (candidate === undefined) return failure("usage", `unknown candidate id: ${evidence.candidateId}`);
+	if (!/^[a-f0-9]{64}$/.test(evidence.expectedSha256) || evidence.actualSha256 !== evidence.expectedSha256) return failure("process", "model SHA-256 is malformed or does not match the operator-supplied expected digest");
+	const expectedName = MODEL_METADATA_NAME[candidate.candidateId];
+	const metadataName = /^general\.name\s*=\s*(.+)$/im.exec(evidence.metadataOutput)?.[1]?.trim();
+	const normalizeName = (value: string): string => value.toLowerCase().replace(/[^a-z0-9]/g, "");
+	if (expectedName === undefined || metadataName === undefined || !normalizeName(metadataName).includes(normalizeName(expectedName))) return failure("process", "GGUF metadata does not identify the exact candidate model");
+	if (!new RegExp(`general\\.file_type\\s*=.*\\b${candidate.ggufQuant}\\b`, "i").test(evidence.metadataOutput)) return failure("process", `GGUF metadata does not identify quant ${candidate.ggufQuant}`);
+	if (!/general\.architecture\s*=\s*\S+/i.test(evidence.metadataOutput)) return failure("process", "GGUF metadata does not contain general.architecture");
+	if (!/general\.name\s*=\s*\S+/i.test(evidence.metadataOutput)) return failure("process", "GGUF metadata does not contain general.name");
+	return { ok: true, value: { candidate, sha256: evidence.actualSha256, metadataOutput: evidence.metadataOutput } };
+}
+
+export interface GgufMetadataIdentity {
+	readonly version: number;
+	readonly generalName: string;
+	readonly architecture: string;
+	readonly fileType: number;
+}
+
+export async function readGgufMetadata(path: string): Promise<OperatorResult<GgufMetadataIdentity>> {
+	let handle: Awaited<ReturnType<typeof open>>;
+	try { handle = await open(path, "r"); }
+	catch (error) { return failure("process", `could not open GGUF metadata: ${(error as Error).message}`); }
+	try {
+		const metadata = await handle.stat();
+		if (!metadata.isFile() || metadata.size < 24) return failure("process", "GGUF must be a regular file with a complete header");
+		const buffer = Buffer.alloc(Math.min(metadata.size, GGUF_METADATA_READ_LIMIT_BYTES));
+		let loaded = 0;
+		while (loaded < buffer.length) {
+			const next = await handle.read(buffer, loaded, buffer.length - loaded, loaded);
+			if (next.bytesRead === 0) break;
+			loaded += next.bytesRead;
+		}
+		let offset = 0;
+		const ensure = (bytes: number): void => {
+			if (!Number.isSafeInteger(bytes) || bytes < 0 || offset + bytes > loaded) throw new Error(`metadata exceeds the ${GGUF_METADATA_READ_LIMIT_BYTES} byte read limit or file length`);
+		};
+		const readU32 = (): number => { ensure(4); const value = buffer.readUInt32LE(offset); offset += 4; return value; };
+		const readU64 = (): number => {
+			ensure(8);
+			const raw = buffer.readBigUInt64LE(offset);
+			offset += 8;
+			if (raw > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error("GGUF length exceeds JavaScript safe integer range");
+			return Number(raw);
+		};
+		const readString = (): string => {
+			const length = readU64();
+			ensure(length);
+			const value = buffer.subarray(offset, offset + length).toString("utf8");
+			offset += length;
+			return value;
+		};
+		const skipValue = (type: number, depth = 0): void => {
+			if (depth > 8) throw new Error("GGUF metadata nesting exceeds the bounded depth limit");
+			const scalarSizes: Readonly<Record<number, number>> = { 0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8 };
+			if (type === 8) { readString(); return; }
+			if (type === 9) {
+				const elementType = readU32();
+				const count = readU64();
+				if (count > 1_000_000) throw new Error("GGUF metadata array exceeds the bounded element limit");
+				for (let index = 0; index < count; index += 1) skipValue(elementType, depth + 1);
+				return;
+			}
+			const size = scalarSizes[type];
+			if (size === undefined) throw new Error(`unknown GGUF metadata value type ${type}`);
+			ensure(size);
+			offset += size;
+		};
+		ensure(4);
+		if (buffer.subarray(0, 4).toString("ascii") !== "GGUF") return failure("process", "file does not have the GGUF magic header");
+		offset = 4;
+		const version = readU32();
+		if (version < 2 || version > 3) return failure("process", `unsupported GGUF version ${version}`);
+		readU64(); // tensor count
+		const keyValueCount = readU64();
+		if (keyValueCount > 1_000_000) return failure("process", "GGUF metadata key count exceeds the bounded limit");
+		let generalName: string | undefined;
+		let architecture: string | undefined;
+		let fileType: number | undefined;
+		for (let index = 0; index < keyValueCount; index += 1) {
+			const key = readString();
+			const type = readU32();
+			if (key === "general.name") {
+				if (type !== 8) throw new Error("general.name is not a GGUF string");
+				generalName = readString();
+			} else if (key === "general.architecture") {
+				if (type !== 8) throw new Error("general.architecture is not a GGUF string");
+				architecture = readString();
+			} else if (key === "general.file_type") {
+				if (type !== 4) throw new Error("general.file_type is not a GGUF uint32");
+				fileType = readU32();
+			} else {
+				skipValue(type);
+			}
+			if (generalName !== undefined && architecture !== undefined && fileType !== undefined) break;
+		}
+		if (generalName === undefined || architecture === undefined || fileType === undefined) return failure("process", "GGUF metadata lacks general.name, general.architecture, or general.file_type");
+		return { ok: true, value: { version, generalName, architecture, fileType } };
+	} catch (error) {
+		return failure("process", `could not parse bounded GGUF metadata: ${(error as Error).message}`);
+	} finally {
+		await handle.close();
+	}
+}
+
+function killProcessTree(pid: number, signal: NodeJS.Signals): void {
+	try {
+		if (process.platform === "win32") process.kill(pid, signal);
+		else process.kill(-pid, signal);
+	} catch {
+		// A process that has already exited needs no cleanup.
+	}
+}
+
+export async function runBoundedCommand(spec: CommandSpec, limits: { readonly timeoutMs: number; readonly maximumOutputBytes: number }): Promise<OperatorResult<Readonly<{ exitCode: number; stdout: string; stderr: string }>>> {
+	if (spec.executable === "" || spec.executable.includes("\0") || spec.args.some((argument) => argument.includes("\0"))) return failure("usage", "command executable and arguments must be non-empty/NUL-free");
+	if (!Number.isInteger(limits.timeoutMs) || limits.timeoutMs < 1 || !Number.isInteger(limits.maximumOutputBytes) || limits.maximumOutputBytes < 1) return failure("usage", "command limits must be positive integers");
+	return new Promise((resolveResult) => {
+		let settled = false;
+		let timedOut = false;
+		let outputExceeded = false;
+		let stdoutBytes = 0;
+		let stderrBytes = 0;
+		const stdout: Buffer[] = [];
+		const stderr: Buffer[] = [];
+		const child = spawn(spec.executable, [...spec.args], {
+			cwd: spec.cwd,
+			env: spec.env === undefined ? process.env : { ...process.env, ...spec.env },
+			stdio: [spec.stdin === undefined ? "ignore" : "pipe", "pipe", "pipe"],
+			detached: process.platform !== "win32",
+			shell: false,
+		});
+		const finish = (result: OperatorResult<Readonly<{ exitCode: number; stdout: string; stderr: string }>>): void => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timeout);
+			clearTimeout(escalation);
+			resolveResult(result);
+		};
+		const append = (chunks: Buffer[], chunk: Buffer, stream: "stdout" | "stderr"): void => {
+			if (stream === "stdout") stdoutBytes += chunk.byteLength;
+			else stderrBytes += chunk.byteLength;
+			if (stdoutBytes + stderrBytes > limits.maximumOutputBytes) {
+				outputExceeded = true;
+				killProcessTree(child.pid ?? 0, "SIGTERM");
+				return;
+			}
+			chunks.push(chunk);
+		};
+		child.stdout?.on("data", (chunk: Buffer) => append(stdout, Buffer.from(chunk), "stdout"));
+		child.stderr?.on("data", (chunk: Buffer) => append(stderr, Buffer.from(chunk), "stderr"));
+		child.on("error", (error) => finish(failure("process", `could not start ${spec.executable}: ${error.message}`)));
+		child.on("close", (code, signal) => {
+			if (timedOut) return finish(failure("timeout", `command exceeded ${limits.timeoutMs}ms`, { executable: spec.executable }));
+			if (outputExceeded) return finish(failure("output-limit", `command output exceeded ${limits.maximumOutputBytes} bytes`, { executable: spec.executable }));
+			const exitCode = code ?? (signal === null ? 1 : 128);
+			const value = { exitCode, stdout: Buffer.concat(stdout).toString("utf8"), stderr: Buffer.concat(stderr).toString("utf8") };
+			return exitCode === 0 ? finish({ ok: true, value }) : finish(failure("process", `command exited with status ${exitCode}`, { executable: spec.executable, exitCode }));
+		});
+		if (spec.stdin !== undefined) child.stdin?.end(spec.stdin, "utf8");
+		const timeout = setTimeout(() => {
+			timedOut = true;
+			killProcessTree(child.pid ?? 0, "SIGTERM");
+		}, limits.timeoutMs);
+		const escalation = setTimeout(() => {
+			if (timedOut || outputExceeded) killProcessTree(child.pid ?? 0, "SIGKILL");
+		}, limits.timeoutMs + 250);
+	});
+}
