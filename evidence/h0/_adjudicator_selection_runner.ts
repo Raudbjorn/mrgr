@@ -17,18 +17,20 @@ function usage(message: string): { readonly exitCode: 2; readonly message: strin
 	return { exitCode: 2, message };
 }
 
-function parseArguments(args: readonly string[]): { manifestPath: string; pairId: string; dryRun: boolean; allowNonLoopback: boolean } | ReturnType<typeof usage> {
+function parseArguments(args: readonly string[]): { manifestPath: string; pairId: string; dryRun: boolean; allowNonLoopback: boolean; warmupEvidencePath?: string } | ReturnType<typeof usage> {
 	let manifestPath: string | undefined;
 	let pairId: string | undefined;
 	let dryRun = false;
 	let allowNonLoopback = false;
+	let warmupEvidencePath: string | undefined;
 	for (let index = 0; index < args.length; index += 1) {
 		const argument = args[index]!;
-		if (argument === "--manifest" || argument === "--pair") {
+		if (argument === "--manifest" || argument === "--pair" || argument === "--warmup-evidence") {
 			const value = args[index + 1];
 			if (value === undefined || value.startsWith("--")) return usage(`${argument} requires a value`);
 			if (argument === "--manifest") manifestPath = value;
-			else pairId = value;
+			else if (argument === "--pair") pairId = value;
+			else warmupEvidencePath = value;
 			index += 1;
 		} else if (argument === "--dry-run") dryRun = true;
 		else if (argument === "--allow-non-loopback") allowNonLoopback = true;
@@ -36,7 +38,7 @@ function parseArguments(args: readonly string[]): { manifestPath: string; pairId
 	}
 	if (manifestPath === undefined) return usage("--manifest is required");
 	if (pairId === undefined) return usage("--pair is required");
-	return { manifestPath, pairId, dryRun, allowNonLoopback };
+	return { manifestPath, pairId, dryRun, allowNonLoopback, ...(warmupEvidencePath === undefined ? {} : { warmupEvidencePath }) };
 }
 
 export async function main(args: readonly string[], io: CliIo = systemIo): Promise<number> {

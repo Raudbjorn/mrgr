@@ -1,7 +1,9 @@
 import { chmod, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import * as operatorModule from "../../../../evidence/h0/adjudicator-selection/operator.js";
 
 import {
 	buildRuntimeCommands,
@@ -10,21 +12,35 @@ import {
 	planPairPreflight,
 	readGgufMetadata,
 	runBoundedCommand,
+	terminateOwnedProcessGroups,
 	validateModelEvidence,
+	validateManifestMatrix,
 	validateOperatorPlan,
 	validateRuntimeBuildEvidence,
 	validateSourceCheckoutEvidence,
 } from "../../../../evidence/h0/adjudicator-selection/operator.js";
 import { validateCampaignManifest } from "../../../../evidence/h0/adjudicator-selection/runner.js";
+import { atomicWriteJson, main as operatorMain, validateBoundExecutionIdentity } from "../../../../evidence/h0/_adjudicator_selection_operator.js";
 
 const REPO_ROOT = resolve(import.meta.dirname, "../../../..");
 const PLAN_PATH = join(REPO_ROOT, "evidence/h0/adjudicator-selection/campaign-plan.json");
 const TEMPLATE_PATH = join(REPO_ROOT, "evidence/h0/adjudicator-selection/manifest.compatibility.template.json");
+const QUALITY_TEMPLATE_PATH = join(REPO_ROOT, "evidence/h0/adjudicator-selection/manifest.quality.template.json");
 const OPERATOR_PATH = join(REPO_ROOT, "evidence/h0/_adjudicator_selection_operator.ts");
 const RUNBOOK_PATH = join(REPO_ROOT, "evidence/h0/adjudicator-selection/OPERATOR.md");
 const PINNED_REPOSITORY = "https://github.com/Raudbjorn/ggml-llama.cpp";
 const PINNED_COMMIT = "ca41ef399ad791c53e17c5bccc92aa5663287bf4";
 const temporaryDirectories: string[] = [];
+
+function canonicalJson(value: unknown): string {
+	if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+	if (typeof value === "object" && value !== null) return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${canonicalJson((value as Record<string, unknown>)[key])}`).join(",")}}`;
+	return JSON.stringify(value) ?? "null";
+}
+
+function digest(value: Uint8Array | string): string {
+	return createHash("sha256").update(value).digest("hex");
+}
 
 afterEach(async () => {
 	for (const directory of temporaryDirectories.splice(0)) await rm(directory, { recursive: true, force: true });
@@ -92,6 +108,8 @@ describe("adjudicator operator plan", () => {
 		if (!valid.ok) return;
 		expect(valid.value.skippedPairs).toHaveLength(2);
 		expect((valid.value.skippedPairs ?? []).every((row) => row.reason.length > 0)).toBe(true);
+		expect(validateManifestMatrix(plan.value, valid.value)).toMatchObject({ ok: true });
+		expect(validateManifestMatrix(plan.value, { ...valid.value, skippedPairs: valid.value.skippedPairs?.map((row, index) => index === 0 ? { ...row, backend: "vulkan" } : row) })).toMatchObject({ ok: false });
 
 		const wrongRepository = {
 			...materialized,
@@ -100,6 +118,19 @@ describe("adjudicator operator plan", () => {
 				: pair),
 		};
 		expect(validateCampaignManifest(wrongRepository, false)).toMatchObject({ ok: false, error: { kind: "startup" } });
+	});
+
+	it("checks in matching compatibility and quality templates with hashed execution evidence fields", async () => {
+		const compatibility = JSON.parse(await readFile(TEMPLATE_PATH, "utf8")) as Record<string, unknown>;
+		const quality = JSON.parse(await readFile(QUALITY_TEMPLATE_PATH, "utf8")) as Record<string, unknown>;
+		expect(compatibility.stage).toBe("compatibility");
+		expect(quality.stage).toBe("quality");
+		expect({ ...quality, stage: "compatibility" }).toEqual(compatibility);
+		for (const pair of compatibility.pairs as Array<Record<string, unknown>>) {
+			const config = pair.serverConfiguration as Record<string, unknown>;
+			for (const field of ["binary", "cliBinary", "benchBinary", "tokenizeBinary", "ggufBinary", "binarySha256", "cliBinarySha256", "benchBinarySha256", "tokenizeBinarySha256", "ggufBinarySha256", "runtimeEvidence", "runtimeEvidenceDigest", "modelPath", "modelEvidence", "modelEvidenceDigest", "preflightEvidenceByStage"]) expect(config).toHaveProperty(field);
+			expect(config.preflightEvidenceByStage).toEqual(expect.objectContaining({ compatibility: expect.any(String), quality: expect.any(String) }));
+		}
 	});
 });
 
@@ -113,6 +144,9 @@ describe("adjudicator operator workflow", () => {
 				buildRoot: "/tmp/build root",
 				backend,
 				jobs: 4,
+				cCompiler: "/opt/intel/oneapi/compiler/latest/bin/icx",
+				cxxCompiler: "/opt/intel/oneapi/compiler/latest/bin/icpx",
+				oneapiRoot: "/opt/intel/oneapi",
 			});
 			expect(result).toMatchObject({ ok: true });
 			if (!result.ok) continue;
@@ -120,9 +154,74 @@ describe("adjudicator operator workflow", () => {
 			expect(result.value.configure.executable).toBe("cmake");
 			expect(result.value.configure.args).toContain("-DCMAKE_BUILD_TYPE=Release");
 			expect(result.value.configure.args).toContain(`-DGGML_${backend === "openvino" ? "OPENVINO" : backend.toUpperCase()}=ON`);
+			expect(result.value.configure.args).toEqual(expect.arrayContaining([
+				"-DCMAKE_C_COMPILER=/opt/intel/oneapi/compiler/latest/bin/icx",
+				"-DCMAKE_CXX_COMPILER=/opt/intel/oneapi/compiler/latest/bin/icpx",
+				"-DCMAKE_C_COMPILER_LAUNCHER=",
+				"-DCMAKE_CXX_COMPILER_LAUNCHER=",
+			]));
+			if (backend === "sycl") expect(result.value.configure.args).toContain("-DGGML_SYCL_DEVICE_ARCH=acm-g10");
+			expect(result.value.configure.env).toEqual(expect.objectContaining({ ONEAPI_ROOT: "/opt/intel/oneapi", CMPLR_ROOT: "/opt/intel/oneapi/compiler/latest", MKLROOT: "/opt/intel/oneapi/mkl/latest", TBBROOT: "/opt/intel/oneapi/tbb/latest", CC: "/opt/intel/oneapi/compiler/latest/bin/icx", CXX: "/opt/intel/oneapi/compiler/latest/bin/icpx" }));
+			expect(result.value.build.env).toEqual(result.value.configure.env);
 			expect(result.value.configure.args.filter((argument) => /^-DGGML_(SYCL|VULKAN|OPENVINO)=ON$/.test(argument))).toHaveLength(1);
 			expect(result.value.build.args).toEqual(expect.arrayContaining(["--parallel", "4", "--target", "llama-server", "llama-cli", "llama-bench", "llama-tokenize", "llama-gguf"]));
 		}
+	});
+
+	it("rejects relative and protected output paths before normalization", () => {
+		const validate = (operatorModule as unknown as { validateSafeOperatorPath?: (path: string, label: string) => { ok: boolean } }).validateSafeOperatorPath;
+		expect(validate).toBeTypeOf("function");
+		if (validate === undefined) return;
+		expect(validate("relative/output", "evidence directory")).toMatchObject({ ok: false });
+		for (const path of ["/usr/local/campaign", "/etc/campaign", "/var/lib/campaign", "/opt/campaign", "/srv/campaign", "/proc/campaign", "/sys/campaign"]) expect(validate(path, "campaign root")).toMatchObject({ ok: false });
+		expect(validate("/mnt/mrgr/campaign with spaces", "campaign root")).toMatchObject({ ok: true });
+	});
+
+	it("parses representative llama-bench JSONL into exact numeric pp512 and tg64 metrics", () => {
+		const parse = (operatorModule as unknown as { parseBenchmarkMetrics?: (output: string, expected: unknown) => { ok: boolean; value?: unknown } }).parseBenchmarkMetrics;
+		expect(parse).toBeTypeOf("function");
+		if (parse === undefined) return;
+		const pp = JSON.stringify({ build_commit: "ca41ef39", model_filename: "gemma.gguf", type_k: "q8_0", type_v: "f16", n_prompt: 512, n_gen: 0, n_depth: 0, avg_ts: 321.5, stddev_ts: 2.5, samples_ts: [319, 324] });
+		const tg = JSON.stringify({ build_commit: "ca41ef39", model_filename: "gemma.gguf", type_k: "q8_0", type_v: "f16", n_prompt: 0, n_gen: 64, n_depth: 12345, avg_ts: 18.25, stddev_ts: 0.25, samples_ts: [18, 18.5] });
+		expect(parse(pp, { promptTokens: 512, generationTokens: 0, depthTokens: 0, keyType: "q8_0", valueType: "f16" })).toMatchObject({ ok: true, value: { tokensPerSecond: 321.5, sampleCount: 2 } });
+		expect(parse(tg, { promptTokens: 0, generationTokens: 64, depthTokens: 12345, keyType: "q8_0", valueType: "f16" })).toMatchObject({ ok: true, value: { tokensPerSecond: 18.25, sampleCount: 2 } });
+		expect(parse(JSON.stringify({ n_prompt: 512, n_gen: 0, n_depth: 0, avg_ts: "fast" }), { promptTokens: 512, generationTokens: 0, depthTokens: 0, keyType: "q8_0", valueType: "f16" })).toMatchObject({ ok: false });
+	});
+
+	it("parses numeric Intel GPU memory samples and rejects nonempty fake output", () => {
+		const parse = (operatorModule as unknown as { parseGpuMemorySamples?: (output: string) => { ok: boolean; value?: unknown } }).parseGpuMemorySamples;
+		expect(parse).toBeTypeOf("function");
+		if (parse === undefined) return;
+		const fixture = JSON.stringify([{ period: { duration: 250 }, "physical-memory": { local0: { used: 7_654_321, total: 17_179_869_184 } } }]);
+		expect(parse(fixture)).toEqual({ ok: true, value: [{ vramBytes: 7_654_321, totalVramBytes: 17_179_869_184 }] });
+		expect(parse("GPU looked fine")).toMatchObject({ ok: false });
+		expect(parse(JSON.stringify([{ period: { duration: 250 } }]))).toMatchObject({ ok: false });
+	});
+
+	it("validates the actual server response channel and decision schema before warm authorization", () => {
+		const validate = (operatorModule as unknown as { validateServerDecisionResponse?: (value: unknown) => { ok: boolean; value?: unknown } }).validateServerDecisionResponse;
+		expect(validate).toBeTypeOf("function");
+		if (validate === undefined) return;
+		const response = { choices: [{ message: { content: '{"decision":"halt","reason":"fixture"}' } }], usage: { prompt_tokens: 111, completion_tokens: 7 } };
+		expect(validate(response)).toMatchObject({ ok: true, value: { channel: "content", decision: { decision: "halt", reason: "fixture" }, inputTokens: 111, outputTokens: 7 } });
+		expect(validate({ choices: [{ message: { content: response.choices[0]!.message.content, reasoning_content: response.choices[0]!.message.content } }], usage: response.usage })).toMatchObject({ ok: false });
+		expect(validate({ status: "ok" })).toMatchObject({ ok: false });
+	});
+
+	it("rejects atomic evidence whose serialized bytes exceed the reader-compatible cap", () => {
+		const serialize = (operatorModule as unknown as { serializeBoundedJson?: (value: unknown, maximumBytes: number) => { ok: boolean; value?: Uint8Array } }).serializeBoundedJson;
+		expect(serialize).toBeTypeOf("function");
+		if (serialize === undefined) return;
+		expect(serialize({ evidence: "x".repeat(64) }, 256)).toMatchObject({ ok: true });
+		expect(serialize({ evidence: "x".repeat(300) }, 256)).toMatchObject({ ok: false, error: { kind: "output-limit" } });
+	});
+
+	it("does not leave a partial file when combined evidence exceeds the atomic reader cap", async () => {
+		const directory = await mkdtemp(join(tmpdir(), "operator output cap "));
+		temporaryDirectories.push(directory);
+		const output = join(directory, "too-large.json");
+		await expect(atomicWriteJson(output, { combinedEvidence: "x".repeat(16_777_216) })).rejects.toThrow(/exceeds 16777216 bytes/);
+		await expect(readFile(output)).rejects.toMatchObject({ code: "ENOENT" });
 	});
 
 	it("constructs operation, isolated-server, tokenizer-depth, and benchmark preflights with primary cache types", async () => {
@@ -168,7 +267,15 @@ describe("adjudicator operator workflow", () => {
 	it("emits argv-only, nonprivileged build and preflight commands", async () => {
 		const loaded = await loadOperatorPlan(PLAN_PATH);
 		if (!loaded.ok) throw new Error(loaded.error.message);
-		const build = buildRuntimeCommands(loaded.value, { sourceRepository: "/tmp/source with spaces", buildRoot: "/tmp/build with spaces", backend: "sycl", jobs: 2 });
+		const build = buildRuntimeCommands(loaded.value, {
+			sourceRepository: "/tmp/source with spaces",
+			buildRoot: "/tmp/build with spaces",
+			backend: "sycl",
+			jobs: 2,
+			cCompiler: "/opt/intel/oneapi/compiler/latest/bin/icx",
+			cxxCompiler: "/opt/intel/oneapi/compiler/latest/bin/icpx",
+			oneapiRoot: "/opt/intel/oneapi",
+		});
 		if (!build.ok) throw new Error(build.error.message);
 		const preflight = planPairPreflight(loaded.value, { pairId: "incumbent-qwen3-coder-30b-a3b-sycl", modelPath: "/tmp/model with spaces.gguf", cliBinary: "/tmp/build/bin/llama-cli", serverBinary: "/tmp/build/bin/llama-server", benchBinary: "/tmp/build/bin/llama-bench", endpoint: "http://127.0.0.1:18081", contextTokens: 8_192, productionPromptDepth: 1_024 });
 		if (!preflight.ok) throw new Error(preflight.error.message);
@@ -197,8 +304,8 @@ describe("adjudicator operator workflow", () => {
 		const syclBuild = {
 			backend: "sycl" as const,
 			buildDirectory: "/tmp/build root/sycl-release-ca41ef399ad7",
-			cmakeCache: "CMAKE_BUILD_TYPE:STRING=Release\nGGML_SYCL:BOOL=ON\nGGML_VULKAN:BOOL=OFF\nGGML_OPENVINO:BOOL=OFF\n",
-			buildMetadata: JSON.stringify({ source_sha: PINNED_COMMIT, build_mode: "default", sycl_device_arch: "" }),
+			cmakeCache: "CMAKE_BUILD_TYPE:STRING=Release\nCMAKE_C_COMPILER:FILEPATH=/opt/intel/oneapi/compiler/latest/bin/icx\nCMAKE_CXX_COMPILER:FILEPATH=/opt/intel/oneapi/compiler/latest/bin/icpx\nCMAKE_C_COMPILER_LAUNCHER:STRING=\nCMAKE_CXX_COMPILER_LAUNCHER:STRING=\nGGML_SYCL_DEVICE_ARCH:STRING=acm-g10\nGGML_SYCL:BOOL=ON\nGGML_VULKAN:BOOL=OFF\nGGML_OPENVINO:BOOL=OFF\n",
+			buildMetadata: JSON.stringify({ source_sha: PINNED_COMMIT, build_mode: "default", sycl_device_arch: "acm-g10" }),
 			binaries: ["llama-server", "llama-cli", "llama-bench", "llama-tokenize", "llama-gguf"].map((name) => `/tmp/build root/sycl-release-ca41ef399ad7/bin/${name}`),
 			versionOutput: "llama-server build 1 (ca41ef39)",
 			linkedLibraries: "libsycl.so => /opt/intel/lib/libsycl.so\nlibze_loader.so => /usr/lib/libze_loader.so\n",
@@ -223,6 +330,64 @@ describe("adjudicator operator workflow", () => {
 		expect(validateModelEvidence(loaded.value, { ...evidence, actualSha256: "b".repeat(64) })).toMatchObject({ ok: false });
 		expect(validateModelEvidence(loaded.value, { ...evidence, metadataOutput: evidence.metadataOutput.replace("Q4_K_M", "Q5_K_M") })).toMatchObject({ ok: false });
 		expect(validateModelEvidence(loaded.value, { ...evidence, metadataOutput: "general.file_type = Q4_K_M\n" })).toMatchObject({ ok: false });
+	});
+
+	it("rehashes and binds the exact backend, five binaries, build flags, GGUF, and manifest metadata", async () => {
+		const loaded = await loadOperatorPlan(PLAN_PATH);
+		if (!loaded.ok) throw new Error(loaded.error.message);
+		const directory = await mkdtemp(join(tmpdir(), "bound execution identity "));
+		temporaryDirectories.push(directory);
+		const binaryNames = ["llama-server", "llama-cli", "llama-bench", "llama-tokenize", "llama-gguf"] as const;
+		const binaryRecords: Record<string, { path: string; sha256: string }> = {};
+		for (const name of binaryNames) {
+			const path = join(directory, name);
+			const contents = Buffer.from(`fixture-${name}`);
+			await writeFile(path, contents);
+			await chmod(path, 0o700);
+			binaryRecords[name] = { path, sha256: digest(contents) };
+		}
+		const runtimeBody = {
+			formatVersion: 2,
+			kind: "runtime-build",
+			runtime: { repository: PINNED_REPOSITORY, commit: PINNED_COMMIT, dirty: false },
+			backend: "sycl",
+			buildDirectory: directory,
+			cmakeCacheSha256: "c".repeat(64),
+			buildConfiguration: { buildType: "Release", enabledBackends: { sycl: true, vulkan: false, openvino: false }, cCompiler: "/opt/intel/oneapi/compiler/latest/bin/icx", cxxCompiler: "/opt/intel/oneapi/compiler/latest/bin/icpx", syclDeviceArch: "acm-g10" },
+			buildMetadata: { source_sha: PINNED_COMMIT, build_mode: "default", sycl_device_arch: "acm-g10" },
+			binaries: binaryRecords,
+			serverVersion: "llama-server ca41ef39",
+			linkedLibraries: binaryNames.map((name) => `${name}\nlibsycl.so => /opt/intel/oneapi/lib/libsycl.so`),
+		};
+		const runtimeRecord = { ...runtimeBody, identityDigest: digest(canonicalJson(runtimeBody)) };
+		const runtimeEvidencePath = join(directory, "runtime.json");
+		await writeFile(runtimeEvidencePath, `${JSON.stringify(runtimeRecord)}\n`);
+		const modelPath = join(directory, "gemma.gguf");
+		const modelContents = Buffer.from("fixture model bytes");
+		await writeFile(modelPath, modelContents);
+		const ggufMetadata = { version: 3, generalName: "bartowski/gemma-4-12B-it", architecture: "gemma4", fileType: 15 };
+		const modelBody = { formatVersion: 2, kind: "model", candidateId: "gemma-4-12b", modelPath, sha256: digest(modelContents), ggufQuant: "Q4_K_M", ggufMetadata, ggufChecker: { executable: binaryRecords["llama-gguf"]!.path, sha256: binaryRecords["llama-gguf"]!.sha256, stdout: "ok", stderr: "" } };
+		const modelRecord = { ...modelBody, identityDigest: digest(canonicalJson(modelBody)) };
+		const modelEvidencePath = join(directory, "model.json");
+		await writeFile(modelEvidencePath, `${JSON.stringify(modelRecord)}\n`);
+		const pair = {
+			pairId: "gemma-4-12b-sycl",
+			endpoint: "http://127.0.0.1:18085",
+			model: { name: "bartowski/gemma-4-12B-it", sha256: modelBody.sha256, ggufQuant: "Q4_K_M", ggufMetadata: { metadataEvidence: modelEvidencePath, generalName: ggufMetadata.generalName, architecture: ggufMetadata.architecture, fileType: ggufMetadata.fileType } },
+			runtime: { repository: PINNED_REPOSITORY, commit: PINNED_COMMIT, build: runtimeRecord.identityDigest, backend: "sycl", dirty: false },
+			cache: { keyType: "q8_0", valueType: "f16" },
+			serverConfiguration: {
+				binary: binaryRecords["llama-server"]!.path, cliBinary: binaryRecords["llama-cli"]!.path, benchBinary: binaryRecords["llama-bench"]!.path, tokenizeBinary: binaryRecords["llama-tokenize"]!.path, ggufBinary: binaryRecords["llama-gguf"]!.path,
+				binarySha256: binaryRecords["llama-server"]!.sha256, cliBinarySha256: binaryRecords["llama-cli"]!.sha256, benchBinarySha256: binaryRecords["llama-bench"]!.sha256, tokenizeBinarySha256: binaryRecords["llama-tokenize"]!.sha256, ggufBinarySha256: binaryRecords["llama-gguf"]!.sha256,
+				runtimeEvidence: runtimeEvidencePath, runtimeEvidenceDigest: runtimeRecord.identityDigest, modelPath, modelEvidence: modelEvidencePath, modelEvidenceDigest: modelRecord.identityDigest,
+			},
+		} as const;
+		const options = { rowCandidateId: "gemma-4-12b", runtimeEvidencePath, modelEvidencePath, serverBinary: pair.serverConfiguration.binary, cliBinary: pair.serverConfiguration.cliBinary, benchBinary: pair.serverConfiguration.benchBinary, modelPath };
+		expect(await validateBoundExecutionIdentity(loaded.value, pair, options)).toMatchObject({ ok: true });
+		expect(await validateBoundExecutionIdentity(loaded.value, { ...pair, runtime: { ...pair.runtime, backend: "vulkan" } }, options)).toMatchObject({ ok: false });
+		expect(await validateBoundExecutionIdentity(loaded.value, pair, { ...options, serverBinary: pair.serverConfiguration.cliBinary })).toMatchObject({ ok: false });
+		expect(await validateBoundExecutionIdentity(loaded.value, { ...pair, serverConfiguration: { ...pair.serverConfiguration, binarySha256: "0".repeat(64) } }, options)).toMatchObject({ ok: false });
+		expect(await validateBoundExecutionIdentity(loaded.value, { ...pair, model: { ...pair.model, ggufMetadata: { ...pair.model.ggufMetadata, architecture: "wrong" } } }, options)).toMatchObject({ ok: false });
 	});
 
 	it("reads the bounded GGUF header values used for exact model identity", async () => {
@@ -274,5 +439,35 @@ describe("adjudicator operator workflow", () => {
 
 		const timeout = await runBoundedCommand({ executable: process.execPath, args: ["-e", "setInterval(() => {}, 1000)"] }, { timeoutMs: 25, maximumOutputBytes: 1_024 });
 		expect(timeout).toMatchObject({ ok: false, error: { kind: "timeout" } });
+	});
+
+	it("rejects unsafe raw CLI paths and missing explicit oneAPI tools before starting a build", async () => {
+		const errors: string[] = [];
+		const io = { stdout: () => undefined, stderr: (line: string) => errors.push(line) };
+		expect(await operatorMain(["build-runtime", "--plan", PLAN_PATH, "--source", "relative/source", "--build-root", "/tmp/build", "--backend", "vulkan", "--jobs", "1"], io)).toBe(2);
+		expect(await operatorMain(["build-runtime", "--plan", PLAN_PATH, "--source", "/mnt/mrgr/research-models", "--build-root", "/usr/local/campaign-build", "--backend", "vulkan", "--jobs", "1"], io)).toBe(2);
+		expect(await operatorMain(["build-runtime", "--plan", PLAN_PATH, "--source", "/mnt/mrgr/research-models", "--build-root", "/tmp/campaign-build", "--backend", "sycl", "--jobs", "1"], io)).toBe(2);
+		expect(errors.join("\n")).toMatch(/absolute path|protected system root|--icx/);
+	});
+
+	it("terminates an owned process group and awaits descendant cleanup", async () => {
+		const directory = await mkdtemp(join(tmpdir(), "operator cleanup "));
+		temporaryDirectories.push(directory);
+		const descendantPidPath = join(directory, "descendant.pid");
+		const script = `const {spawn}=require("node:child_process");const fs=require("node:fs");const child=spawn(process.execPath,["-e","setInterval(()=>{},1000)"],{stdio:"ignore"});fs.writeFileSync(process.argv[1],String(child.pid));setInterval(()=>{},1000);`;
+		const running = runBoundedCommand({ executable: process.execPath, args: ["-e", script, descendantPidPath] }, { timeoutMs: 10_000, maximumOutputBytes: 1_024 });
+		for (let attempt = 0; attempt < 50; attempt += 1) {
+			try { await readFile(descendantPidPath); break; } catch { await new Promise<void>((resolveWait) => setTimeout(resolveWait, 10)); }
+		}
+		const descendantPid = Number(await readFile(descendantPidPath, "utf8"));
+		await terminateOwnedProcessGroups();
+		expect(await running).toMatchObject({ ok: false, error: { kind: "process" } });
+		let alive = true;
+		for (let attempt = 0; attempt < 50 && alive; attempt += 1) {
+			try { process.kill(descendantPid, 0); await new Promise<void>((resolveWait) => setTimeout(resolveWait, 10)); } catch { alive = false; }
+		}
+		expect(alive).toBe(false);
+		const source = await readFile(OPERATOR_PATH, "utf8");
+		expect(source).toMatch(/\[\["SIGINT", 130\], \["SIGTERM", 143\]\]/);
 	});
 });

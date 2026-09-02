@@ -3,28 +3,38 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { access, mkdir, open, readFile, realpath, rename, stat, unlink, writeFile } from "node:fs/promises";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative } from "node:path";
 import { pathToFileURL } from "node:url";
 
 import { buildCampaignMessages } from "./adjudicator-selection/prompts.js";
+import { aggregateCampaign, stableAggregateJson, type CampaignAggregate } from "./adjudicator-selection/aggregate.js";
 import { evaluateHardGates, HARD_GATE_FAILURE_KINDS, type HardGateFailureKind } from "./adjudicator-selection/gates.js";
 import {
 	buildRuntimeCommands,
 	evaluateWorkflowGate,
 	loadOperatorPlan,
+	parseBenchmarkMetrics,
+	parseGpuMemorySamples,
 	planPairPreflight,
 	readGgufMetadata,
+	registerOwnedProcessGroup,
 	runBoundedCommand,
+	serializeBoundedJson,
+	validateServerDecisionResponse,
+	validateSafeOperatorPath,
 	validateModelEvidence,
+	validateManifestMatrix,
 	validateRuntimeBuildEvidence,
 	validateSourceCheckoutEvidence,
+	terminateOwnedProcessGroups,
+	unregisterOwnedProcessGroup,
 	type BuildBackend,
 	type CommandSpec,
 	type OperatorPlan,
 	type OperatorResult,
 	type WorkflowPhase,
 } from "./adjudicator-selection/operator.js";
-import { campaignRecordKey, loadCampaignManifest, planCampaignPair, readBoundedCampaignFile, validateCampaignCallRecord, CAMPAIGN_RECORDS_MAX_BYTES, type CampaignPair, type CampaignPlan } from "./adjudicator-selection/runner.js";
+import { campaignPairIdentityDigest, campaignRecordKey, loadCampaignManifest, planCampaignPair, readBoundedCampaignFile, validateCampaignCallRecord, CAMPAIGN_RECORDS_MAX_BYTES, type CampaignPair, type CampaignPlan } from "./adjudicator-selection/runner.js";
 import type { CampaignCallRecord } from "./adjudicator-selection/types.js";
 
 const COMMAND_TIMEOUT_MS = 30_000;
@@ -36,6 +46,7 @@ const PREFLIGHT_BENCH_TIMEOUT_MS = 600_000;
 const MAX_COMMAND_OUTPUT_BYTES = 4_194_304;
 const MAX_EVIDENCE_BYTES = 16_777_216;
 const MAX_MODEL_BYTES = 68_719_476_736;
+const MAX_RUNTIME_BINARY_BYTES = 1_073_741_824;
 
 export interface CliIo {
 	readonly stdout: (line: string) => void;
@@ -85,11 +96,13 @@ function diag(io: CliIo, level: "INFO" | "ERROR", event: string, fields: Readonl
 	io.stderr(JSON.stringify({ level, event, ...fields }));
 }
 
-async function atomicWriteJson(path: string, value: unknown): Promise<void> {
+export async function atomicWriteJson(path: string, value: unknown): Promise<void> {
+	const serialized = serializeBoundedJson(value, MAX_EVIDENCE_BYTES);
+	if (!serialized.ok) throw new Error(serialized.error.message);
 	await mkdir(dirname(path), { recursive: true, mode: 0o700 });
 	const temporary = `${path}.tmp-${process.pid}`;
 	try {
-		await writeFile(temporary, `${JSON.stringify(value, null, 2)}\n`, { encoding: "utf8", mode: 0o600, flag: "wx" });
+		await writeFile(temporary, serialized.value, { mode: 0o600, flag: "wx" });
 		await rename(temporary, path);
 	} catch (error) {
 		try { await unlink(temporary); } catch { /* No temporary file exists. */ }
@@ -99,7 +112,9 @@ async function atomicWriteJson(path: string, value: unknown): Promise<void> {
 
 async function loadPlanOption(parsed: ParsedArguments): Promise<OperatorResult<OperatorPlan>> {
 	const planPath = required(parsed, "--plan");
-	return planPath.ok ? loadOperatorPlan(resolve(planPath.value)) : planPath;
+	if (!planPath.ok) return planPath;
+	if (!isAbsolute(planPath.value)) return usage("--plan must be an absolute path");
+	return loadOperatorPlan(planPath.value);
 }
 
 async function sourceCheckoutEvidence(plan: OperatorPlan, sourceRepository: string): Promise<OperatorResult<Readonly<{ repository: string; commit: string; dirty: false }>>> {
@@ -127,6 +142,9 @@ async function commandBuildRuntime(parsed: ParsedArguments, io: CliIo): Promise<
 	const buildRoot = required(parsed, "--build-root");
 	const backendRaw = required(parsed, "--backend");
 	const jobs = integerOption(parsed, "--jobs", 1, 64);
+	const icx = parsed.values.get("--icx");
+	const icpx = parsed.values.get("--icpx");
+	const oneapiRoot = parsed.values.get("--oneapi-root");
 	if (!plan.ok) return plan;
 	if (!source.ok) return source;
 	if (!buildRoot.ok) return buildRoot;
@@ -134,10 +152,25 @@ async function commandBuildRuntime(parsed: ParsedArguments, io: CliIo): Promise<
 	if (!jobs.ok) return jobs;
 	const backend = backendFromString(backendRaw.value);
 	if (!backend.ok) return backend;
-	const commands = buildRuntimeCommands(plan.value, { sourceRepository: resolve(source.value), buildRoot: resolve(buildRoot.value), backend: backend.value, jobs: jobs.value });
+	const safeSource = validateSafeOperatorPath(source.value, "source repository");
+	const safeBuildRoot = validateSafeOperatorPath(buildRoot.value, "build root");
+	if (!safeSource.ok) return safeSource;
+	if (!safeBuildRoot.ok) return safeBuildRoot;
+	if (backend.value === "sycl" && (icx === undefined || icpx === undefined || oneapiRoot === undefined)) return usage("SYCL build requires --icx, --icpx, and --oneapi-root");
+	if ([icx, icpx, oneapiRoot].some((value) => value !== undefined) && [icx, icpx, oneapiRoot].some((value) => value === undefined)) return usage("--icx, --icpx, and --oneapi-root must be supplied together");
+	for (const [label, tool] of [["icx", icx], ["icpx", icpx]] as const) {
+		if (tool === undefined) continue;
+		if (!isAbsolute(tool)) return usage(`--${label} must be an absolute executable path`);
+		try { await access(tool, constants.X_OK); } catch { return usage(`--${label} is not executable`); }
+	}
+	if (oneapiRoot !== undefined) {
+		if (!isAbsolute(oneapiRoot)) return usage("--oneapi-root must be absolute");
+		try { if (!(await stat(oneapiRoot)).isDirectory()) return usage("--oneapi-root must be a directory"); } catch { return usage("--oneapi-root must be a readable directory"); }
+	}
+	const commands = buildRuntimeCommands(plan.value, { sourceRepository: safeSource.value, buildRoot: safeBuildRoot.value, backend: backend.value, jobs: jobs.value, ...(icx === undefined ? {} : { cCompiler: icx, cxxCompiler: icpx!, oneapiRoot: oneapiRoot! }) });
 	if (!commands.ok) return commands;
-	diag(io, "INFO", "source-check-start", { source: resolve(source.value) });
-	const sourceIdentity = await sourceCheckoutEvidence(plan.value, resolve(source.value));
+	diag(io, "INFO", "source-check-start", { source: safeSource.value });
+	const sourceIdentity = await sourceCheckoutEvidence(plan.value, safeSource.value);
 	if (!sourceIdentity.ok) return sourceIdentity;
 	for (const [event, command] of [["configure", commands.value.configure], ["build", commands.value.build]] as const) {
 		diag(io, "INFO", `${event}-start`, { backend: backend.value, buildDirectory: commands.value.buildDirectory });
@@ -172,11 +205,15 @@ async function commandVerifyRuntime(parsed: ParsedArguments): Promise<OperatorRe
 	if (!buildDirectoryRaw.ok) return buildDirectoryRaw;
 	if (!backendRaw.ok) return backendRaw;
 	if (!evidenceDirectoryRaw.ok) return evidenceDirectoryRaw;
+	for (const [raw, label] of [[source.value, "source repository"], [buildDirectoryRaw.value, "build directory"], [evidenceDirectoryRaw.value, "evidence directory"]] as const) {
+		const safe = validateSafeOperatorPath(raw, label);
+		if (!safe.ok) return safe;
+	}
 	const backend = backendFromString(backendRaw.value);
 	if (!backend.ok) return backend;
-	const sourceIdentity = await sourceCheckoutEvidence(plan.value, resolve(source.value));
+	const sourceIdentity = await sourceCheckoutEvidence(plan.value, source.value);
 	if (!sourceIdentity.ok) return sourceIdentity;
-	const buildDirectory = resolve(buildDirectoryRaw.value);
+	const buildDirectory = buildDirectoryRaw.value;
 	const cache = await readBoundedCampaignFile(join(buildDirectory, "CMakeCache.txt"), MAX_COMMAND_OUTPUT_BYTES, "CMake cache");
 	if (!cache.ok) return { ok: false, error: { kind: "process", message: cache.error.message } };
 	const buildMetadata = await readBoundedCampaignFile(join(buildDirectory, "build-metadata.json"), 1_048_576, "generated build metadata");
@@ -206,40 +243,55 @@ async function commandVerifyRuntime(parsed: ParsedArguments): Promise<OperatorRe
 		linkedLibraries: libraries.join("\n"),
 	});
 	if (!checked.ok) return checked;
+	const hashedBinaries: Record<string, Readonly<{ path: string; sha256: string }>> = {};
+	for (const [index, name] of binaryNames.entries()) {
+		const binary = binaries[index]!;
+		const digest = await sha256File(binary, name, MAX_RUNTIME_BINARY_BYTES);
+		if (!digest.ok) return digest;
+		hashedBinaries[name] = { path: binary, sha256: digest.value };
+	}
 	const identity = {
-		formatVersion: 1,
+		formatVersion: 2,
+		kind: "runtime-build",
 		runtime: sourceIdentity.value,
 		backend: backend.value,
 		buildDirectory,
 		cmakeCacheSha256: createHash("sha256").update(cache.value).digest("hex"),
+		buildConfiguration: {
+			buildType: "Release",
+			enabledBackends: { sycl: backend.value === "sycl", vulkan: backend.value === "vulkan", openvino: backend.value === "openvino" },
+			cCompiler: /^CMAKE_C_COMPILER:FILEPATH=(.+)$/m.exec(cache.value.toString("utf8"))?.[1] ?? null,
+			cxxCompiler: /^CMAKE_CXX_COMPILER:FILEPATH=(.+)$/m.exec(cache.value.toString("utf8"))?.[1] ?? null,
+			syclDeviceArch: /^GGML_SYCL_DEVICE_ARCH:STRING=(.*)$/m.exec(cache.value.toString("utf8"))?.[1] ?? "",
+		},
 		buildMetadata: JSON.parse(buildMetadata.value.toString("utf8")) as unknown,
-		binaries,
+		binaries: hashedBinaries,
 		serverVersion: `${serverVersion.value.stdout}${serverVersion.value.stderr}`,
 		linkedLibraries: libraries,
 	};
-	const digest = createHash("sha256").update(JSON.stringify(identity)).digest("hex");
-	const evidencePath = join(resolve(evidenceDirectoryRaw.value), `runtime-${backend.value}.json`);
+	const digest = createHash("sha256").update(canonicalJson(identity)).digest("hex");
+	const evidencePath = join(evidenceDirectoryRaw.value, `runtime-${backend.value}.json`);
 	await atomicWriteJson(evidencePath, { ...identity, identityDigest: digest });
 	return { ok: true, value: { evidencePath, identityDigest: digest } };
 }
 
-async function sha256File(path: string): Promise<OperatorResult<string>> {
+async function sha256File(path: string, label = "file", maximumBytes = MAX_MODEL_BYTES): Promise<OperatorResult<string>> {
 	let handle: Awaited<ReturnType<typeof open>>;
-	try { handle = await open(path, "r"); } catch (error) { return usage(`could not open model: ${(error as Error).message}`); }
+	try { handle = await open(path, "r"); } catch (error) { return usage(`could not open ${label}: ${(error as Error).message}`); }
 	try {
 		const metadata = await handle.stat();
-		if (!metadata.isFile() || metadata.size < 1 || metadata.size > MAX_MODEL_BYTES) return usage(`model must be a regular file from 1 to ${MAX_MODEL_BYTES} bytes`);
+		if (!metadata.isFile() || metadata.size < 1 || metadata.size > maximumBytes) return usage(`${label} must be a regular file from 1 to ${maximumBytes} bytes`);
 		const hash = createHash("sha256");
 		const buffer = Buffer.alloc(8_388_608);
 		let offset = 0;
 		while (offset < metadata.size) {
 			const next = await handle.read(buffer, 0, Math.min(buffer.length, metadata.size - offset), offset);
-			if (next.bytesRead === 0) return usage("model changed or ended while hashing");
+			if (next.bytesRead === 0) return usage(`${label} changed or ended while hashing`);
 			hash.update(buffer.subarray(0, next.bytesRead));
 			offset += next.bytesRead;
 		}
 		const after = await handle.stat();
-		if (after.size !== metadata.size || after.mtimeMs !== metadata.mtimeMs) return usage("model changed while hashing");
+		if (after.size !== metadata.size || after.mtimeMs !== metadata.mtimeMs) return usage(`${label} changed while hashing`);
 		return { ok: true, value: hash.digest("hex") };
 	} finally {
 		await handle.close();
@@ -250,6 +302,103 @@ function canonicalJson(value: unknown): string {
 	if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
 	if (typeof value === "object" && value !== null) return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${canonicalJson((value as Record<string, unknown>)[key])}`).join(",")}}`;
 	return JSON.stringify(value) ?? "null";
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function identityDigest(value: Record<string, unknown>): string {
+	const { identityDigest: _ignored, ...body } = value;
+	return createHash("sha256").update(canonicalJson(body)).digest("hex");
+}
+
+interface BoundExecutionIdentity {
+	readonly runtimeEvidencePath: string;
+	readonly runtimeEvidenceDigest: string;
+	readonly modelEvidencePath: string;
+	readonly modelEvidenceDigest: string;
+	readonly binaries: Readonly<{ server: Readonly<{ path: string; sha256: string }>; cli: Readonly<{ path: string; sha256: string }>; bench: Readonly<{ path: string; sha256: string }>; tokenize: Readonly<{ path: string; sha256: string }>; gguf: Readonly<{ path: string; sha256: string }> }>;
+	readonly model: Readonly<{ path: string; sha256: string; metadata: unknown }>;
+}
+
+async function readJsonEvidence(path: string, label: string): Promise<OperatorResult<Record<string, unknown>>> {
+	const bytes = await readBoundedCampaignFile(path, MAX_EVIDENCE_BYTES, label);
+	if (!bytes.ok) return { ok: false, error: { kind: "process", message: bytes.error.message } };
+	let value: unknown;
+	try { value = JSON.parse(bytes.value.toString("utf8")); } catch { return usage(`${label} is not valid JSON`); }
+	return isRecord(value) ? { ok: true, value } : usage(`${label} must be a JSON object`);
+}
+
+export async function validateBoundExecutionIdentity(plan: OperatorPlan, pair: CampaignPair, options: Readonly<{
+	rowCandidateId: string;
+	runtimeEvidencePath: string;
+	modelEvidencePath: string;
+	serverBinary: string;
+	cliBinary: string;
+	benchBinary: string;
+	modelPath: string;
+}>): Promise<OperatorResult<BoundExecutionIdentity>> {
+	const runtime = await readJsonEvidence(options.runtimeEvidencePath, "runtime evidence");
+	if (!runtime.ok) return runtime;
+	const runtimeDigest = identityDigest(runtime.value);
+	const buildBackend = pair.runtime.backend === "openvino-stateless" ? "openvino" : pair.runtime.backend;
+	if (runtime.value.formatVersion !== 2 || runtime.value.kind !== "runtime-build" || runtime.value.identityDigest !== runtimeDigest || pair.runtime.build !== runtimeDigest || runtime.value.backend !== buildBackend || !isRecord(runtime.value.runtime) || runtime.value.runtime.repository !== pair.runtime.repository || runtime.value.runtime.commit !== pair.runtime.commit || runtime.value.runtime.dirty !== false || !isRecord(runtime.value.binaries) || typeof runtime.value.cmakeCacheSha256 !== "string" || !/^[a-f0-9]{64}$/.test(runtime.value.cmakeCacheSha256) || !isRecord(runtime.value.buildMetadata) || runtime.value.buildMetadata.source_sha !== pair.runtime.commit || !isRecord(runtime.value.buildConfiguration) || runtime.value.buildConfiguration.buildType !== "Release" || !isRecord(runtime.value.buildConfiguration.enabledBackends) || !Array.isArray(runtime.value.linkedLibraries) || runtime.value.linkedLibraries.length !== 5 || !runtime.value.linkedLibraries.every((entry) => typeof entry === "string" && entry.trim() !== "" && !/\bnot found\b/i.test(entry)) || typeof runtime.value.serverVersion !== "string" || runtime.value.serverVersion.trim() === "") return usage("runtime evidence does not match the exact pair backend, commit, build flags, libraries, and build identity");
+	const expectedEnabled = { sycl: buildBackend === "sycl", vulkan: buildBackend === "vulkan", openvino: buildBackend === "openvino" };
+	if (canonicalJson(runtime.value.buildConfiguration.enabledBackends) !== canonicalJson(expectedEnabled) || (buildBackend === "sycl" && (typeof runtime.value.buildConfiguration.cCompiler !== "string" || !runtime.value.buildConfiguration.cCompiler.endsWith("/icx") || typeof runtime.value.buildConfiguration.cxxCompiler !== "string" || !runtime.value.buildConfiguration.cxxCompiler.endsWith("/icpx") || runtime.value.buildConfiguration.syclDeviceArch !== "acm-g10"))) return usage("runtime evidence build configuration does not match the exact isolated backend/toolchain");
+	const combinedLibraries = runtime.value.linkedLibraries.join("\n");
+	const requiredLibrary = buildBackend === "sycl" ? /libsycl\.so/i : buildBackend === "vulkan" ? /libvulkan\.so/i : /libopenvino(?:_[a-z]+)?\.so/i;
+	const forbiddenLibraries = buildBackend === "sycl" ? [/libvulkan\.so/i, /libopenvino(?:_[a-z]+)?\.so/i] : buildBackend === "vulkan" ? [/libsycl\.so/i, /libopenvino(?:_[a-z]+)?\.so/i] : [/libsycl\.so/i, /libvulkan\.so/i];
+	if (!requiredLibrary.test(combinedLibraries) || forbiddenLibraries.some((pattern) => pattern.test(combinedLibraries))) return usage("runtime evidence linked libraries do not match its exclusive backend");
+	const config = pair.serverConfiguration;
+	if (typeof config.tokenizeBinary !== "string" || !isAbsolute(config.tokenizeBinary) || typeof config.ggufBinary !== "string" || !isAbsolute(config.ggufBinary)) return usage("manifest must bind absolute tokenizer and GGUF inspection binaries");
+	const binaryRoles = [["llama-server", "server", options.serverBinary], ["llama-cli", "cli", options.cliBinary], ["llama-bench", "bench", options.benchBinary], ["llama-tokenize", "tokenize", config.tokenizeBinary], ["llama-gguf", "gguf", config.ggufBinary]] as const;
+	const binaries: Record<string, Readonly<{ path: string; sha256: string }>> = {};
+	for (const [recordName, role, expectedPath] of binaryRoles) {
+		const entry = runtime.value.binaries[recordName];
+		if (!isRecord(entry) || entry.path !== expectedPath || typeof entry.sha256 !== "string" || !/^[a-f0-9]{64}$/.test(entry.sha256)) return usage(`runtime evidence does not bind the exact ${recordName} path and SHA-256`);
+		const actual = await sha256File(expectedPath, recordName, MAX_RUNTIME_BINARY_BYTES);
+		if (!actual.ok) return actual;
+		if (actual.value !== entry.sha256) return usage(`${recordName} SHA-256 changed after runtime verification`);
+		binaries[role] = { path: expectedPath, sha256: entry.sha256 };
+	}
+	const model = await readJsonEvidence(options.modelEvidencePath, "model evidence");
+	if (!model.ok) return model;
+	const modelDigest = identityDigest(model.value);
+	if (model.value.formatVersion !== 2 || model.value.kind !== "model" || model.value.identityDigest !== modelDigest || model.value.candidateId !== options.rowCandidateId || model.value.modelPath !== options.modelPath || model.value.sha256 !== pair.model.sha256 || model.value.ggufQuant !== pair.model.ggufQuant || !isRecord(model.value.ggufMetadata)) return usage("model evidence does not match the exact matrix candidate, GGUF path, SHA, quant, and metadata");
+	if (!isRecord(model.value.ggufChecker) || model.value.ggufChecker.executable !== binaries.gguf!.path || model.value.ggufChecker.sha256 !== binaries.gguf!.sha256) return usage("model evidence was not produced by the exact verified GGUF inspection binary");
+	const actualModelSha = await sha256File(options.modelPath, "model", MAX_MODEL_BYTES);
+	if (!actualModelSha.ok) return actualModelSha;
+	if (actualModelSha.value !== pair.model.sha256) return usage("GGUF SHA-256 changed after model verification");
+	const expectedConfig: Readonly<Record<string, unknown>> = {
+		binary: options.serverBinary,
+		cliBinary: options.cliBinary,
+		benchBinary: options.benchBinary,
+		tokenizeBinary: binaries.tokenize!.path,
+		ggufBinary: binaries.gguf!.path,
+		binarySha256: binaries.server!.sha256,
+		cliBinarySha256: binaries.cli!.sha256,
+		benchBinarySha256: binaries.bench!.sha256,
+		tokenizeBinarySha256: binaries.tokenize!.sha256,
+		ggufBinarySha256: binaries.gguf!.sha256,
+		runtimeEvidence: options.runtimeEvidencePath,
+		runtimeEvidenceDigest: runtimeDigest,
+		modelPath: options.modelPath,
+		modelEvidence: options.modelEvidencePath,
+		modelEvidenceDigest: modelDigest,
+	};
+	for (const [key, expected] of Object.entries(expectedConfig)) if (config[key] !== expected) return usage(`manifest serverConfiguration.${key} does not match verified execution identity`);
+	if (isRecord(pair.model.ggufMetadata)) {
+		if (pair.model.ggufMetadata.metadataEvidence !== options.modelEvidencePath || pair.model.ggufMetadata.generalName !== model.value.ggufMetadata.generalName || pair.model.ggufMetadata.architecture !== model.value.ggufMetadata.architecture || pair.model.ggufMetadata.fileType !== model.value.ggufMetadata.fileType) return usage("manifest GGUF metadata does not match the verified model record");
+	}
+	return { ok: true, value: {
+		runtimeEvidencePath: options.runtimeEvidencePath,
+		runtimeEvidenceDigest: runtimeDigest,
+		modelEvidencePath: options.modelEvidencePath,
+		modelEvidenceDigest: modelDigest,
+		binaries: binaries as BoundExecutionIdentity["binaries"],
+		model: { path: options.modelPath, sha256: pair.model.sha256, metadata: model.value.ggufMetadata },
+	} };
 }
 
 function pairIdentityDigest(pair: CampaignPair): string {
@@ -264,7 +413,7 @@ function pairIdentityDigest(pair: CampaignPair): string {
 }
 
 function pairWorkloadIdentityDigest(pair: CampaignPair): string {
-	const serverConfiguration = Object.fromEntries(Object.entries(pair.serverConfiguration).filter(([key]) => key !== "preflightEvidence"));
+	const serverConfiguration = serverWorkloadConfiguration(pair.serverConfiguration);
 	return createHash("sha256").update(canonicalJson({
 		pairId: pair.pairId,
 		endpoint: pair.endpoint,
@@ -272,6 +421,10 @@ function pairWorkloadIdentityDigest(pair: CampaignPair): string {
 		runtime: pair.runtime,
 		serverConfiguration,
 	})).digest("hex");
+}
+
+function serverWorkloadConfiguration(configuration: Readonly<Record<string, unknown>>): Readonly<Record<string, unknown>> {
+	return Object.fromEntries(Object.entries(configuration).filter(([key]) => key !== "preflightEvidence" && key !== "preflightEvidenceByStage"));
 }
 
 async function loadCompletePairRecords(campaignPlan: CampaignPlan): Promise<OperatorResult<readonly CampaignCallRecord[]>> {
@@ -296,6 +449,37 @@ async function loadCompletePairRecords(campaignPlan: CampaignPlan): Promise<Oper
 	return { ok: true, value: campaignPlan.calls.map((call) => records.get(campaignRecordKey(call))!) };
 }
 
+export async function canonicalStageCompletion(campaignPlan: CampaignPlan): Promise<OperatorResult<Record<string, unknown>>> {
+	if (campaignPlan.manifest.stage !== "quality" || campaignPlan.calls.length !== 270) return usage("full quality completion requires the exact 270-call quality workload");
+	const records = await loadCompletePairRecords(campaignPlan);
+	if (!records.ok) return records;
+	if (records.value.length !== 270) return usage("full quality completion requires exactly 270 current records");
+	if (!records.value.every((record) => record.timings.warm)) return usage("full quality completion requires every recorded call to follow verified operator warmup");
+	const body = {
+		formatVersion: 1,
+		kind: "full-quality-completion",
+		campaign: {
+			campaignId: campaignPlan.manifest.campaignId,
+			corpusSha256: campaignPlan.manifest.corpus.sha256,
+			decisionSchemaSha256: campaignPlan.manifest.decisionSchema.sha256,
+			seed: campaignPlan.manifest.seed,
+			postWarmupRequestLimitMs: campaignPlan.manifest.postWarmupRequestLimitMs,
+		},
+		pairId: campaignPlan.pair.pairId,
+		pairIdentityDigest: pairIdentityDigest(campaignPlan.pair),
+		pairWorkloadIdentityDigest: pairWorkloadIdentityDigest(campaignPlan.pair),
+		cache: campaignPlan.pair.cache,
+		calls: records.value.length,
+		recordSetSha256: createHash("sha256").update(canonicalJson(records.value)).digest("hex"),
+		complete: true,
+	};
+	return { ok: true, value: { ...body, stableHashSha256: createHash("sha256").update(canonicalJson(body)).digest("hex") } };
+}
+
+export function validateCanonicalStageCompletionEvidence(supplied: unknown, current: Record<string, unknown>): OperatorResult<true> {
+	return canonicalJson(supplied) === canonicalJson(current) ? { ok: true, value: true } : usage("stage completion is not canonical evidence derived from the exact current 270-record set");
+}
+
 async function commandVerifyModel(parsed: ParsedArguments): Promise<OperatorResult<unknown>> {
 	const plan = await loadPlanOption(parsed);
 	const candidate = required(parsed, "--candidate");
@@ -309,10 +493,12 @@ async function commandVerifyModel(parsed: ParsedArguments): Promise<OperatorResu
 	if (!ggufRaw.ok) return ggufRaw;
 	if (!expectedSha.ok) return expectedSha;
 	if (!evidenceDirectory.ok) return evidenceDirectory;
-	const model = resolve(modelRaw.value);
-	const ggufBinary = resolve(ggufRaw.value);
-	if (!isAbsolute(model) || !isAbsolute(ggufBinary) || ggufBinary.startsWith("/usr/")) return usage("model and isolated GGUF binary paths must be absolute and non-system");
-	const actualSha = await sha256File(model);
+	const safeEvidence = validateSafeOperatorPath(evidenceDirectory.value, "evidence directory");
+	if (!safeEvidence.ok) return safeEvidence;
+	const model = modelRaw.value;
+	const ggufBinary = ggufRaw.value;
+	if (!isAbsolute(modelRaw.value) || !isAbsolute(ggufRaw.value) || ggufBinary.startsWith("/usr/")) return usage("model and isolated GGUF binary paths must be absolute and non-system");
+	const actualSha = await sha256File(model, "model", MAX_MODEL_BYTES);
 	if (!actualSha.ok) return actualSha;
 	const metadata = await readGgufMetadata(model);
 	if (!metadata.ok) return metadata;
@@ -326,18 +512,22 @@ async function commandVerifyModel(parsed: ParsedArguments): Promise<OperatorResu
 	const metadataOutput = `general.name = ${metadata.value.generalName}\ngeneral.architecture = ${metadata.value.architecture}\ngeneral.file_type = ${candidateIdentity.ggufQuant}\n`;
 	const checked = validateModelEvidence(plan.value, { candidateId: candidate.value, expectedSha256: expectedSha.value, actualSha256: actualSha.value, metadataOutput });
 	if (!checked.ok) return checked;
-	const record = {
-		formatVersion: 1,
+	const checkerSha = await sha256File(ggufBinary, "GGUF checker", MAX_RUNTIME_BINARY_BYTES);
+	if (!checkerSha.ok) return checkerSha;
+	const recordBody = {
+		formatVersion: 2,
+		kind: "model",
 		candidateId: candidate.value,
 		modelPath: model,
 		sha256: actualSha.value,
 		ggufQuant: checked.value.candidate.ggufQuant,
 		ggufMetadata: metadata.value,
-		ggufChecker: { executable: ggufBinary, stdout: checker.value.stdout, stderr: checker.value.stderr },
+		ggufChecker: { executable: ggufBinary, sha256: checkerSha.value, stdout: checker.value.stdout, stderr: checker.value.stderr },
 	};
-	const evidencePath = join(resolve(evidenceDirectory.value), `model-${candidate.value}.json`);
+	const record = { ...recordBody, identityDigest: createHash("sha256").update(canonicalJson(recordBody)).digest("hex") };
+	const evidencePath = join(safeEvidence.value, `model-${candidate.value}.json`);
 	await atomicWriteJson(evidencePath, record);
-	return { ok: true, value: { evidencePath, sha256: actualSha.value } };
+	return { ok: true, value: { evidencePath, sha256: actualSha.value, identityDigest: record.identityDigest } };
 }
 
 interface ManagedProcess {
@@ -379,8 +569,12 @@ function startManagedProcess(spec: CommandSpec, maximumOutputBytes: number): Ope
 	child.stderr?.on("data", (chunk: Buffer) => capture(stderr, chunk));
 	child.on("error", (error) => { startupError = error; });
 	const stopped = new Promise<Readonly<{ code: number | null; signal: NodeJS.Signals | null }>>((resolveStopped) => {
-		child.on("close", (code, signal) => resolveStopped({ code, signal }));
+		child.on("close", (code, signal) => {
+			unregisterOwnedProcessGroup(child.pid);
+			resolveStopped({ code, signal });
+		});
 	});
+	registerOwnedProcessGroup(child.pid, stopped);
 	return {
 		ok: true,
 		value: {
@@ -476,20 +670,39 @@ async function commandPreflight(parsed: ParsedArguments, io: CliIo): Promise<Ope
 	const gpuStatsRaw = required(parsed, "--gpu-stats-bin");
 	const gpuDevice = required(parsed, "--gpu-device");
 	const evidenceDirectory = required(parsed, "--evidence-dir");
+	const runtimeEvidenceRaw = required(parsed, "--runtime-evidence");
+	const modelEvidenceRaw = required(parsed, "--model-evidence");
 	const contextTokens = integerOption(parsed, "--context-tokens", 1_024, 1_048_576);
-	for (const result of [plan, manifestRaw, pairId, modelRaw, cliRaw, serverRaw, benchRaw, gpuStatsRaw, gpuDevice, evidenceDirectory, contextTokens]) if (!result.ok) return result;
-	if (!plan.ok || !manifestRaw.ok || !pairId.ok || !modelRaw.ok || !cliRaw.ok || !serverRaw.ok || !benchRaw.ok || !gpuStatsRaw.ok || !gpuDevice.ok || !evidenceDirectory.ok || !contextTokens.ok) return usage("invalid preflight arguments");
-	const manifestPath = resolve(manifestRaw.value);
+	for (const result of [plan, manifestRaw, pairId, modelRaw, cliRaw, serverRaw, benchRaw, gpuStatsRaw, gpuDevice, evidenceDirectory, runtimeEvidenceRaw, modelEvidenceRaw, contextTokens]) if (!result.ok) return result;
+	if (!plan.ok || !manifestRaw.ok || !pairId.ok || !modelRaw.ok || !cliRaw.ok || !serverRaw.ok || !benchRaw.ok || !gpuStatsRaw.ok || !gpuDevice.ok || !evidenceDirectory.ok || !runtimeEvidenceRaw.ok || !modelEvidenceRaw.ok || !contextTokens.ok) return usage("invalid preflight arguments");
+	if (!isAbsolute(gpuStatsRaw.value)) return usage("--gpu-stats-bin must be an explicit absolute executable path");
+	for (const [raw, label] of [[manifestRaw.value, "campaign manifest"], [evidenceDirectory.value, "evidence directory"], [runtimeEvidenceRaw.value, "runtime evidence"], [modelEvidenceRaw.value, "model evidence"]] as const) {
+		const safe = validateSafeOperatorPath(raw, label);
+		if (!safe.ok) return safe;
+	}
+	const manifestPath = manifestRaw.value;
 	const campaignPlan = await planCampaignPair({ manifestPath, pairId: pairId.value });
 	if (!campaignPlan.ok) return { ok: false, error: { kind: "process", message: campaignPlan.error.message } };
+	const matrix = validateManifestMatrix(plan.value, campaignPlan.value.manifest);
+	if (!matrix.ok) return matrix;
 	const pairRow = plan.value.matrix.find((row) => row.pairId === pairId.value);
 	if (pairRow === undefined || pairRow.disposition === "skip" || pairRow.endpoint !== campaignPlan.value.pair.endpoint) return usage("manifest pair is absent, skipped, or does not use the matrix endpoint");
+	const boundIdentity = await validateBoundExecutionIdentity(plan.value, campaignPlan.value.pair, {
+		rowCandidateId: pairRow.candidateId,
+		runtimeEvidencePath: runtimeEvidenceRaw.value,
+		modelEvidencePath: modelEvidenceRaw.value,
+		serverBinary: serverRaw.value,
+		cliBinary: cliRaw.value,
+		benchBinary: benchRaw.value,
+		modelPath: modelRaw.value,
+	});
+	if (!boundIdentity.ok) return boundIdentity;
 	const provisional = planPairPreflight(plan.value, {
 		pairId: pairId.value,
-		modelPath: resolve(modelRaw.value),
-		cliBinary: resolve(cliRaw.value),
-		serverBinary: resolve(serverRaw.value),
-		benchBinary: resolve(benchRaw.value),
+		modelPath: modelRaw.value,
+		cliBinary: cliRaw.value,
+		serverBinary: serverRaw.value,
+		benchBinary: benchRaw.value,
 		endpoint: campaignPlan.value.pair.endpoint,
 		contextTokens: contextTokens.value,
 		productionPromptDepth: 1,
@@ -501,7 +714,7 @@ async function commandPreflight(parsed: ParsedArguments, io: CliIo): Promise<Ope
 	if (!operation.ok) return operation;
 	const server = startManagedProcess(provisional.value.server, MAX_COMMAND_OUTPUT_BYTES);
 	if (!server.ok) return server;
-	const gpuStats = startManagedProcess({ executable: resolve(gpuStatsRaw.value), args: ["-J", "-m", "-s", "250", "-n", "0", "-d", gpuDevice.value, "-o", "-"] }, MAX_COMMAND_OUTPUT_BYTES);
+	const gpuStats = startManagedProcess({ executable: gpuStatsRaw.value, args: ["-J", "-m", "-s", "250", "-n", "0", "-d", gpuDevice.value, "-o", "-"] }, MAX_COMMAND_OUTPUT_BYTES);
 	if (!gpuStats.ok) { await server.value.stop(); return gpuStats; }
 	let result: OperatorResult<unknown>;
 	try {
@@ -523,7 +736,7 @@ async function commandPreflight(parsed: ParsedArguments, io: CliIo): Promise<Ope
 		const firstCall = campaignPlan.value.calls[0];
 		if (firstCall === undefined) return usage("campaign plan has no preflight call");
 		const firstPrompt = buildCampaignMessages(firstCall.triple, firstCall.arm);
-		const warmupBody = JSON.stringify({ model: campaignPlan.value.pair.model.name, messages: firstPrompt.messages, max_tokens: 16, temperature: 0, seed: firstCall.seed, json_schema: campaignPlan.value.manifest.decisionSchema.value });
+		const warmupBody = JSON.stringify({ model: campaignPlan.value.pair.model.name, messages: firstPrompt.messages, max_tokens: 512, temperature: 0, seed: firstCall.seed, json_schema: campaignPlan.value.manifest.decisionSchema.value });
 		const requestUrl = new URL("v1/chat/completions", campaignPlan.value.pair.endpoint.endsWith("/") ? campaignPlan.value.pair.endpoint : `${campaignPlan.value.pair.endpoint}/`).href;
 		const latencies: number[] = [];
 		const memory: Array<Readonly<{ request: "cold" | "warm"; vmRssKiB: number; vmHwmKiB: number }>> = [];
@@ -532,6 +745,8 @@ async function commandPreflight(parsed: ParsedArguments, io: CliIo): Promise<Ope
 			if (gpuStartupError !== null || gpuStats.value.child.exitCode !== null || gpuStats.value.child.signalCode !== null) return { ok: false, error: { kind: "process", message: gpuStartupError === null ? "GPU sampler exited before request measurements completed" : `could not start GPU sampler: ${gpuStartupError.message}` } };
 			const request = await fetchJson(requestUrl, { method: "POST", headers: { "content-type": "application/json" }, body: warmupBody }, PREFLIGHT_REQUEST_TIMEOUT_MS);
 			if (!request.ok) return request;
+			const validatedResponse = validateServerDecisionResponse(request.value.value);
+			if (!validatedResponse.ok) return validatedResponse;
 			latencies.push(request.value.elapsedMs);
 			const snapshot = await ramSnapshot(server.value.child.pid!);
 			if (!snapshot.ok) return snapshot;
@@ -539,39 +754,58 @@ async function commandPreflight(parsed: ParsedArguments, io: CliIo): Promise<Ope
 		}
 		await server.value.stop();
 		await gpuStats.value.stop();
-		const vramSamples = Buffer.concat(gpuStats.value.stdout).toString("utf8");
-		if (vramSamples.trim() === "") return { ok: false, error: { kind: "process", message: "GPU sampler produced no VRAM evidence" } };
+		const vramOutput = Buffer.concat(gpuStats.value.stdout).toString("utf8");
+		const vramSamples = parseGpuMemorySamples(vramOutput);
+		if (!vramSamples.ok) return vramSamples;
 		const finalPlan = planPairPreflight(plan.value, {
 			pairId: pairId.value,
-			modelPath: resolve(modelRaw.value),
-			cliBinary: resolve(cliRaw.value),
-			serverBinary: resolve(serverRaw.value),
-			benchBinary: resolve(benchRaw.value),
+			modelPath: modelRaw.value,
+			cliBinary: cliRaw.value,
+			serverBinary: serverRaw.value,
+			benchBinary: benchRaw.value,
 			endpoint: campaignPlan.value.pair.endpoint,
 			contextTokens: contextTokens.value,
 			productionPromptDepth,
 			cache: campaignPlan.value.pair.cache,
 		});
 		if (!finalPlan.ok) return finalPlan;
-		const benchmarks: Array<Readonly<{ label: string; stdout: string; stderr: string }>> = [];
+		const benchmarks: Array<Readonly<{ label: string; metrics: unknown }>> = [];
 		for (const benchmark of finalPlan.value.benchmarks) {
 			const measured = await runBoundedCommand(benchmark.command, { timeoutMs: PREFLIGHT_BENCH_TIMEOUT_MS, maximumOutputBytes: MAX_COMMAND_OUTPUT_BYTES });
 			if (!measured.ok) return measured;
-			benchmarks.push({ label: benchmark.label, stdout: measured.value.stdout, stderr: measured.value.stderr });
+			const expected = benchmark.label === "production-pp"
+				? { promptTokens: productionPromptDepth, generationTokens: 0, depthTokens: 0, keyType: campaignPlan.value.pair.cache.keyType, valueType: campaignPlan.value.pair.cache.valueType }
+				: benchmark.label === "pp512"
+					? { promptTokens: 512, generationTokens: 0, depthTokens: 0, keyType: campaignPlan.value.pair.cache.keyType, valueType: campaignPlan.value.pair.cache.valueType }
+					: { promptTokens: 0, generationTokens: 64, depthTokens: productionPromptDepth, keyType: campaignPlan.value.pair.cache.keyType, valueType: campaignPlan.value.pair.cache.valueType };
+			const metrics = parseBenchmarkMetrics(measured.value.stdout, expected);
+			if (!metrics.ok) return metrics;
+			benchmarks.push({ label: benchmark.label, metrics: metrics.value });
 		}
 		const evidence = {
-			formatVersion: 1,
+			formatVersion: 2,
+			kind: "pair-preflight",
 			pairId: pairId.value,
 			endpoint: campaignPlan.value.pair.endpoint,
-			serverBinary: resolve(serverRaw.value),
-			modelPath: resolve(modelRaw.value),
+			manifestIdentity: {
+				campaignId: campaignPlan.value.manifest.campaignId,
+				stage: campaignPlan.value.manifest.stage,
+				corpusSha256: campaignPlan.value.manifest.corpus.sha256,
+				decisionSchemaSha256: campaignPlan.value.manifest.decisionSchema.sha256,
+				campaignPairIdentityDigest: campaignPairIdentityDigest(campaignPlan.value),
+				plannedCalls: campaignPlan.value.calls.length,
+				distinctPromptShapes: depths.length,
+			},
+			executionIdentity: boundIdentity.value,
+			serverBinary: serverRaw.value,
+			modelPath: modelRaw.value,
 			cache: campaignPlan.value.pair.cache,
 			operation: { passed: true, stdout: operation.value.stdout, stderr: operation.value.stderr },
 			server: { passed: true, coldRequestMs: latencies[0], warmRequestMs: latencies.slice(1), log: Buffer.concat(server.value.stderr).toString("utf8") },
 			productionPromptDepth: { maximum: productionPromptDepth, prompts: depths },
-			performance: { passed: true, benchmarks, ramKiB: memory, vramSampler: vramSamples },
+			performance: { passed: true, benchmarks, ramKiB: memory, vramSamples: vramSamples.value },
 		};
-		const evidencePath = join(resolve(evidenceDirectory.value), `preflight-${pairId.value}.json`);
+		const evidencePath = join(evidenceDirectory.value, `preflight-${campaignPlan.value.manifest.stage}-${pairId.value}.json`);
 		await atomicWriteJson(evidencePath, evidence);
 		result = { ok: true, value: { evidencePath, productionPromptDepth, coldRequestMs: latencies[0], warmRequestMs: latencies.slice(1) } };
 	} finally {
@@ -588,11 +822,23 @@ async function commandCompatibilityGate(parsed: ParsedArguments): Promise<Operat
 	if (!manifestRaw.ok) return manifestRaw;
 	if (!pairId.ok) return pairId;
 	if (!outputRaw.ok) return outputRaw;
-	const campaignPlan = await planCampaignPair({ manifestPath: resolve(manifestRaw.value), pairId: pairId.value });
+	for (const [raw, label] of [[manifestRaw.value, "campaign manifest"], [outputRaw.value, "gate output"]] as const) { const safe = validateSafeOperatorPath(raw, label); if (!safe.ok) return safe; }
+	const campaignPlan = await planCampaignPair({ manifestPath: manifestRaw.value, pairId: pairId.value });
 	if (!campaignPlan.ok) return { ok: false, error: { kind: "process", message: campaignPlan.error.message } };
 	if (campaignPlan.value.manifest.stage !== "compatibility") return usage("compatibility-gate requires a compatibility manifest");
-	const records = await loadCompletePairRecords(campaignPlan.value);
+	const canonical = await canonicalCompatibilityGate(campaignPlan.value);
+	if (!canonical.ok) return canonical;
+	const hardGates = canonical.value.hardGates as Readonly<{ passed: boolean; failures: readonly unknown[] }>;
+	const output = outputRaw.value;
+	await atomicWriteJson(output, canonical.value);
+	return { ok: true, value: { evidencePath: output, passed: hardGates.passed, failures: hardGates.failures } };
+}
+
+async function canonicalCompatibilityGate(campaignPlan: CampaignPlan): Promise<OperatorResult<Record<string, unknown>>> {
+	if (campaignPlan.manifest.stage !== "compatibility" || campaignPlan.calls.length !== 18) return usage("compatibility gate requires the exact 18-call compatibility workload");
+	const records = await loadCompletePairRecords(campaignPlan);
 	if (!records.ok) return records;
+	if (!records.value.every((record) => record.timings.warm)) return usage("compatibility gate requires every recorded call to follow verified operator warmup");
 	const failureCounts = Object.fromEntries(HARD_GATE_FAILURE_KINDS.map((kind) => [kind, 0])) as Record<HardGateFailureKind, number>;
 	const postWarmupLatencyMs: number[] = [];
 	for (const record of records.value) {
@@ -600,21 +846,20 @@ async function commandCompatibilityGate(parsed: ParsedArguments): Promise<Operat
 		const kind = record.failure?.kind;
 		if (kind !== undefined && HARD_GATE_FAILURE_KINDS.includes(kind as HardGateFailureKind)) failureCounts[kind as HardGateFailureKind] += 1;
 	}
-	const hardGates = evaluateHardGates({ postWarmupLatencyMs, failureCounts, requestLimitMs: campaignPlan.value.manifest.postWarmupRequestLimitMs });
-	const record = {
+	const hardGates = evaluateHardGates({ postWarmupLatencyMs, failureCounts, requestLimitMs: campaignPlan.manifest.postWarmupRequestLimitMs });
+	const body = {
 		formatVersion: 1,
 		kind: "compatibility-gate",
-		campaignId: campaignPlan.value.manifest.campaignId,
-		pairId: pairId.value,
-		pairIdentityDigest: pairIdentityDigest(campaignPlan.value.pair),
-		pairWorkloadIdentityDigest: pairWorkloadIdentityDigest(campaignPlan.value.pair),
+		campaignId: campaignPlan.manifest.campaignId,
+		pairId: campaignPlan.pair.pairId,
+		pairIdentityDigest: pairIdentityDigest(campaignPlan.pair),
+		pairWorkloadIdentityDigest: pairWorkloadIdentityDigest(campaignPlan.pair),
 		calls: records.value.length,
+		recordSetSha256: createHash("sha256").update(canonicalJson(records.value)).digest("hex"),
 		failureCounts,
 		hardGates,
 	};
-	const output = resolve(outputRaw.value);
-	await atomicWriteJson(output, record);
-	return { ok: true, value: { evidencePath: output, passed: hardGates.passed, failures: hardGates.failures } };
+	return { ok: true, value: { ...body, stableHashSha256: createHash("sha256").update(canonicalJson(body)).digest("hex") } };
 }
 
 async function commandStageCompletion(parsed: ParsedArguments): Promise<OperatorResult<unknown>> {
@@ -624,29 +869,38 @@ async function commandStageCompletion(parsed: ParsedArguments): Promise<Operator
 	if (!manifestRaw.ok) return manifestRaw;
 	if (!pairId.ok) return pairId;
 	if (!outputRaw.ok) return outputRaw;
-	const campaignPlan = await planCampaignPair({ manifestPath: resolve(manifestRaw.value), pairId: pairId.value });
+	for (const [raw, label] of [[manifestRaw.value, "campaign manifest"], [outputRaw.value, "completion output"]] as const) { const safe = validateSafeOperatorPath(raw, label); if (!safe.ok) return safe; }
+	const campaignPlan = await planCampaignPair({ manifestPath: manifestRaw.value, pairId: pairId.value });
 	if (!campaignPlan.ok) return { ok: false, error: { kind: "process", message: campaignPlan.error.message } };
 	if (campaignPlan.value.manifest.stage !== "quality") return usage("stage-completion requires a quality manifest");
-	const records = await loadCompletePairRecords(campaignPlan.value);
-	if (!records.ok) return records;
-	const record = {
-		formatVersion: 1,
-		kind: "full-quality-completion",
-		campaignId: campaignPlan.value.manifest.campaignId,
-		pairId: pairId.value,
-		pairIdentityDigest: pairIdentityDigest(campaignPlan.value.pair),
-		pairWorkloadIdentityDigest: pairWorkloadIdentityDigest(campaignPlan.value.pair),
-		cache: campaignPlan.value.pair.cache,
-		calls: records.value.length,
-		complete: true,
-	};
-	const output = resolve(outputRaw.value);
-	await atomicWriteJson(output, record);
-	return { ok: true, value: { evidencePath: output, calls: records.value.length } };
+	const record = await canonicalStageCompletion(campaignPlan.value);
+	if (!record.ok) return record;
+	const output = outputRaw.value;
+	await atomicWriteJson(output, record.value);
+	return { ok: true, value: { evidencePath: output, calls: 270 } };
 }
 
 function phaseFromString(value: string): OperatorResult<WorkflowPhase> {
 	return value === "compatibility" || value === "quality" || value === "turbo4" || value === "turbo3" ? { ok: true, value } : usage("--phase must be compatibility, quality, turbo4, or turbo3");
+}
+
+async function loadCanonicalSelectionAggregate(path: string, campaignRoot: string): Promise<OperatorResult<CampaignAggregate>> {
+	const safePath = validateSafeOperatorPath(path, "selection aggregate");
+	const safeRoot = validateSafeOperatorPath(campaignRoot, "primary campaign root");
+	if (!safePath.ok) return safePath;
+	if (!safeRoot.ok) return safeRoot;
+	const current = await aggregateCampaign({ campaignRoot: safeRoot.value });
+	if (!current.ok) return { ok: false, error: { kind: "process", message: current.error.message } };
+	const bytes = await readBoundedCampaignFile(safePath.value, MAX_EVIDENCE_BYTES, "selection aggregate");
+	if (!bytes.ok) return { ok: false, error: { kind: "process", message: bytes.error.message } };
+	const canonical = validateCanonicalSelectionAggregateEvidence(bytes.value, current.value);
+	if (!canonical.ok) return canonical;
+	return { ok: true, value: current.value };
+}
+
+export function validateCanonicalSelectionAggregateEvidence(bytes: Uint8Array, current: CampaignAggregate): OperatorResult<true> {
+	const expected = Buffer.from(stableAggregateJson(current), "utf8");
+	return Buffer.from(bytes).equals(expected) ? { ok: true, value: true } : usage("selection aggregate is not the canonical aggregate derived from the current primary campaign records");
 }
 
 async function commandRunStage(parsed: ParsedArguments): Promise<OperatorResult<unknown>> {
@@ -661,9 +915,15 @@ async function commandRunStage(parsed: ParsedArguments): Promise<OperatorResult<
 	if (!plan.ok || !phaseRaw.ok || !manifestRaw.ok || !pairId.ok || !runnerBin.ok || !runnerScript.ok || !preflightRaw.ok) return usage("invalid run-stage arguments");
 	const phase = phaseFromString(phaseRaw.value);
 	if (!phase.ok) return phase;
-	const manifestPath = resolve(manifestRaw.value);
+	const safeManifest = validateSafeOperatorPath(manifestRaw.value, "campaign manifest");
+	const safePreflight = validateSafeOperatorPath(preflightRaw.value, "preflight evidence");
+	if (!safeManifest.ok) return safeManifest;
+	if (!safePreflight.ok) return safePreflight;
+	const manifestPath = safeManifest.value;
 	const manifest = await loadCampaignManifest(manifestPath);
 	if (!manifest.ok) return { ok: false, error: { kind: "process", message: manifest.error.message } };
+	const matrix = validateManifestMatrix(plan.value, manifest.value);
+	if (!matrix.ok) return matrix;
 	const pair = manifest.value.pairs.find((entry) => entry.pairId === pairId.value);
 	if (pair === undefined) return usage(`unknown manifest pair: ${pairId.value}`);
 	let compatibilityPassed = phase.value === "compatibility";
@@ -672,81 +932,155 @@ async function commandRunStage(parsed: ParsedArguments): Promise<OperatorResult<
 	let turbo4QualityComplete = false;
 	if (phase.value === "quality") {
 		const gatePath = parsed.values.get("--compatibility-gate");
-		if (gatePath === undefined) return usage("--compatibility-gate is required for quality");
-		const bytes = await readBoundedCampaignFile(resolve(gatePath), MAX_EVIDENCE_BYTES, "compatibility gate evidence");
+		const compatibilityManifestPath = parsed.values.get("--compatibility-manifest");
+		if (gatePath === undefined || compatibilityManifestPath === undefined) return usage("--compatibility-gate and --compatibility-manifest are required for quality");
+		for (const [raw, label] of [[gatePath, "compatibility gate"], [compatibilityManifestPath, "compatibility manifest"]] as const) { const safe = validateSafeOperatorPath(raw, label); if (!safe.ok) return safe; }
+		const compatibilityPlan = await planCampaignPair({ manifestPath: compatibilityManifestPath, pairId: pairId.value });
+		if (!compatibilityPlan.ok) return { ok: false, error: { kind: "process", message: compatibilityPlan.error.message } };
+		const currentGate = await canonicalCompatibilityGate(compatibilityPlan.value);
+		if (!currentGate.ok) return currentGate;
+		const bytes = await readBoundedCampaignFile(gatePath, MAX_EVIDENCE_BYTES, "compatibility gate evidence");
 		if (!bytes.ok) return { ok: false, error: { kind: "process", message: bytes.error.message } };
 		let evidence: unknown;
 		try { evidence = JSON.parse(bytes.value.toString("utf8")); } catch { return usage("compatibility gate evidence is not valid JSON"); }
-		compatibilityPassed = typeof evidence === "object" && evidence !== null && (evidence as { kind?: unknown }).kind === "compatibility-gate" && (evidence as { pairId?: unknown }).pairId === pairId.value && (evidence as { pairIdentityDigest?: unknown }).pairIdentityDigest === pairIdentityDigest(pair) && (evidence as { hardGates?: { passed?: unknown } }).hardGates?.passed === true;
+		compatibilityPassed = canonicalJson(evidence) === canonicalJson(currentGate.value) && isRecord(evidence) && isRecord(evidence.hardGates) && evidence.hardGates.passed === true && evidence.pairWorkloadIdentityDigest === pairWorkloadIdentityDigest(pair) && evidence.campaignId === manifest.value.campaignId;
 		if (!compatibilityPassed) return usage("compatibility gate evidence does not prove this exact pair passed all hard gates");
 	}
 	if (phase.value === "turbo4" || phase.value === "turbo3") {
 		const aggregatePath = parsed.values.get("--selection-aggregate");
-		if (aggregatePath === undefined) return usage("--selection-aggregate is required for TurboQuant");
-		const bytes = await readBoundedCampaignFile(resolve(aggregatePath), MAX_EVIDENCE_BYTES, "selection aggregate");
-		if (!bytes.ok) return { ok: false, error: { kind: "process", message: bytes.error.message } };
-		let aggregate: unknown;
-		try { aggregate = JSON.parse(bytes.value.toString("utf8")); } catch { return usage("selection aggregate is not valid JSON"); }
-		const selectedPair = typeof aggregate === "object" && aggregate !== null && Array.isArray((aggregate as { pairs?: unknown }).pairs)
-			? ((aggregate as { pairs: unknown[] }).pairs.find((entry) => typeof entry === "object" && entry !== null && (entry as { pairId?: unknown }).pairId === pairId.value) as Record<string, unknown> | undefined)
-			: undefined;
-		winnerSelected = typeof aggregate === "object" && aggregate !== null && (aggregate as { selection?: { winnerPairId?: unknown } }).selection?.winnerPairId === pairId.value;
-		compatibilityPassed = typeof selectedPair?.compatibility === "object" && selectedPair.compatibility !== null && (selectedPair.compatibility as { hardGates?: { passed?: unknown } }).hardGates?.passed === true;
-		const selectedModel = selectedPair?.model as { name?: unknown; sha256?: unknown; ggufQuant?: unknown } | undefined;
-		const selectedRuntime = selectedPair?.runtime as { repository?: unknown; commit?: unknown; build?: unknown; backend?: unknown } | undefined;
-		const selectionIdentityMatches = selectedModel?.name === pair.model.name && selectedModel.sha256 === pair.model.sha256 && selectedModel.ggufQuant === pair.model.ggufQuant && selectedRuntime?.repository === pair.runtime.repository && selectedRuntime.commit === pair.runtime.commit && selectedRuntime.build === pair.runtime.build && selectedRuntime.backend === pair.runtime.backend;
-		primaryQualityComplete = selectionIdentityMatches && typeof selectedPair?.quality === "object" && selectedPair.quality !== null && (selectedPair.quality as { status?: unknown }).status === "measured" && typeof selectedPair.cache === "object" && selectedPair.cache !== null && (selectedPair.cache as { keyType?: unknown }).keyType === "q8_0" && (selectedPair.cache as { valueType?: unknown }).valueType === "f16";
+		const campaignRoot = parsed.values.get("--primary-campaign-root");
+		if (aggregatePath === undefined || campaignRoot === undefined) return usage("--selection-aggregate and --primary-campaign-root are required for TurboQuant");
+		const aggregate = await loadCanonicalSelectionAggregate(aggregatePath, campaignRoot);
+		if (!aggregate.ok) return aggregate;
+		const selectedPair = aggregate.value.pairs.find((entry) => entry.pairId === pairId.value);
+		winnerSelected = aggregate.value.selection.winnerPairId === pairId.value;
+		compatibilityPassed = selectedPair?.compatibility.hardGates.passed === true;
+		const selectionIdentityMatches = selectedPair !== undefined && canonicalJson(selectedPair.model) === canonicalJson(pair.model) && canonicalJson(selectedPair.runtime) === canonicalJson({ repository: pair.runtime.repository, commit: pair.runtime.commit, build: pair.runtime.build, backend: pair.runtime.backend }) && canonicalJson(serverWorkloadConfiguration(selectedPair.serverConfiguration)) === canonicalJson(serverWorkloadConfiguration(pair.serverConfiguration));
+		primaryQualityComplete = selectionIdentityMatches && selectedPair?.quality.status === "measured" && selectedPair.quality.overall.calls === 270 && selectedPair.cache.keyType === "q8_0" && selectedPair.cache.valueType === "f16" && aggregate.value.campaign.campaignId === manifest.value.campaignId && aggregate.value.campaign.corpusSha256 === manifest.value.corpus.sha256 && aggregate.value.campaign.decisionSchemaSha256 === manifest.value.decisionSchema.sha256 && aggregate.value.campaign.seed === manifest.value.seed && aggregate.value.campaign.postWarmupRequestLimitMs === manifest.value.postWarmupRequestLimitMs;
 		if (!winnerSelected || !compatibilityPassed || !primaryQualityComplete) return usage("selection aggregate does not prove this pair won after passing compatibility and completing full primary quality");
 	}
 	if (phase.value === "turbo3") {
 		const completionPath = parsed.values.get("--turbo4-completion");
-		if (completionPath === undefined) return usage("--turbo4-completion is required for turbo3");
-		const bytes = await readBoundedCampaignFile(resolve(completionPath), MAX_EVIDENCE_BYTES, "turbo4 quality completion");
+		const turbo4ManifestPath = parsed.values.get("--turbo4-manifest");
+		if (completionPath === undefined || turbo4ManifestPath === undefined) return usage("--turbo4-completion and --turbo4-manifest are required for turbo3");
+		for (const [raw, label] of [[completionPath, "turbo4 completion"], [turbo4ManifestPath, "turbo4 manifest"]] as const) { const safe = validateSafeOperatorPath(raw, label); if (!safe.ok) return safe; }
+		const turbo4Plan = await planCampaignPair({ manifestPath: turbo4ManifestPath, pairId: pairId.value });
+		if (!turbo4Plan.ok) return { ok: false, error: { kind: "process", message: turbo4Plan.error.message } };
+		if (turbo4Plan.value.pair.cache.keyType !== "q8_0" || turbo4Plan.value.pair.cache.valueType !== "turbo4") return usage("turbo4 manifest does not use q8_0/turbo4");
+		const currentCompletion = await canonicalStageCompletion(turbo4Plan.value);
+		if (!currentCompletion.ok) return currentCompletion;
+		const bytes = await readBoundedCampaignFile(completionPath, MAX_EVIDENCE_BYTES, "turbo4 quality completion");
 		if (!bytes.ok) return { ok: false, error: { kind: "process", message: bytes.error.message } };
 		let completion: unknown;
 		try { completion = JSON.parse(bytes.value.toString("utf8")); } catch { return usage("turbo4 quality completion is not valid JSON"); }
-		turbo4QualityComplete = typeof completion === "object" && completion !== null && (completion as { kind?: unknown }).kind === "full-quality-completion" && (completion as { pairId?: unknown }).pairId === pairId.value && (completion as { pairWorkloadIdentityDigest?: unknown }).pairWorkloadIdentityDigest === pairWorkloadIdentityDigest(pair) && (completion as { cache?: { keyType?: unknown; valueType?: unknown } }).cache?.keyType === "q8_0" && (completion as { cache?: { valueType?: unknown } }).cache?.valueType === "turbo4" && (completion as { complete?: unknown }).complete === true;
+		const canonicalCompletion = validateCanonicalStageCompletionEvidence(completion, currentCompletion.value);
+		turbo4QualityComplete = canonicalCompletion.ok && isRecord(completion) && completion.pairId === pairId.value && completion.pairWorkloadIdentityDigest === pairWorkloadIdentityDigest(pair) && isRecord(completion.campaign) && completion.campaign.campaignId === manifest.value.campaignId && completion.campaign.corpusSha256 === manifest.value.corpus.sha256 && completion.campaign.decisionSchemaSha256 === manifest.value.decisionSchema.sha256 && completion.campaign.seed === manifest.value.seed && completion.campaign.postWarmupRequestLimitMs === manifest.value.postWarmupRequestLimitMs;
 		if (!turbo4QualityComplete) return usage("turbo4 completion evidence does not prove this winner completed a full q8_0/turbo4 quality run");
 	}
 	const gate = evaluateWorkflowGate(plan.value, { requestedPhase: phase.value, compatibilityPassed, primaryQualityComplete, winnerSelected, turbo4QualityComplete });
 	if (!gate.ok) return gate;
 	if (pair.cache.keyType !== gate.value.cache.keyType || pair.cache.valueType !== gate.value.cache.valueType) return usage("manifest cache types do not match the gated workflow phase");
 	if ((phase.value === "compatibility" && manifest.value.stage !== "compatibility") || (phase.value !== "compatibility" && manifest.value.stage !== "quality")) return usage("manifest stage does not match the gated workflow phase");
-	const preflightBytes = await readBoundedCampaignFile(resolve(preflightRaw.value), MAX_EVIDENCE_BYTES, "preflight evidence");
+	const preflightBytes = await readBoundedCampaignFile(safePreflight.value, MAX_EVIDENCE_BYTES, "preflight evidence");
 	if (!preflightBytes.ok) return { ok: false, error: { kind: "process", message: preflightBytes.error.message } };
-	if (pair.serverConfiguration.preflightEvidence !== resolve(preflightRaw.value)) return usage("manifest preflightEvidence does not name the supplied absolute evidence path");
+	const preflightEvidenceByStage = pair.serverConfiguration.preflightEvidenceByStage;
+	if (!isRecord(preflightEvidenceByStage) || preflightEvidenceByStage[manifest.value.stage] !== safePreflight.value) return usage("manifest preflightEvidenceByStage does not name the supplied absolute evidence path for this exact stage");
 	let preflight: unknown;
 	try { preflight = JSON.parse(preflightBytes.value.toString("utf8")); } catch { return usage("preflight evidence is not valid JSON"); }
-	if (typeof preflight !== "object" || preflight === null || (preflight as { pairId?: unknown }).pairId !== pairId.value || (preflight as { endpoint?: unknown }).endpoint !== pair.endpoint || (preflight as { operation?: { passed?: unknown } }).operation?.passed !== true || (preflight as { server?: { passed?: unknown } }).server?.passed !== true || (preflight as { performance?: { passed?: unknown } }).performance?.passed !== true || (preflight as { serverBinary?: unknown }).serverBinary !== pair.serverConfiguration.binary || (preflight as { modelPath?: unknown }).modelPath !== pair.serverConfiguration.modelPath || JSON.stringify((preflight as { cache?: unknown }).cache) !== JSON.stringify(pair.cache)) {
+	const pairRow = plan.value.matrix.find((row) => row.pairId === pairId.value);
+	if (pairRow === undefined || pairRow.disposition === "skip") return usage("run-stage pair is not a runnable matrix row");
+	const binary = pair.serverConfiguration.binary;
+	const cliBinary = pair.serverConfiguration.cliBinary;
+	const benchBinary = pair.serverConfiguration.benchBinary;
+	const modelPath = pair.serverConfiguration.modelPath;
+	const runtimeEvidencePath = pair.serverConfiguration.runtimeEvidence;
+	const modelEvidencePath = pair.serverConfiguration.modelEvidence;
+	const contextTokens = pair.serverConfiguration.contextTokens;
+	if (![binary, cliBinary, benchBinary, modelPath, runtimeEvidencePath, modelEvidencePath].every((value) => typeof value === "string" && isAbsolute(value)) || !Number.isInteger(contextTokens) || Number(contextTokens) < 1_024) return usage("manifest server configuration lacks exact absolute binaries/evidence/model paths or context token limit");
+	const boundIdentity = await validateBoundExecutionIdentity(plan.value, pair, {
+		rowCandidateId: pairRow.candidateId,
+		runtimeEvidencePath: runtimeEvidencePath as string,
+		modelEvidencePath: modelEvidencePath as string,
+		serverBinary: binary as string,
+		cliBinary: cliBinary as string,
+		benchBinary: benchBinary as string,
+		modelPath: modelPath as string,
+	});
+	if (!boundIdentity.ok) return boundIdentity;
+	const campaignPlanForIdentity = await planCampaignPair({ manifestPath, pairId: pairId.value });
+	if (!campaignPlanForIdentity.ok) return { ok: false, error: { kind: "process", message: campaignPlanForIdentity.error.message } };
+	const expectedPromptShapes = new Set(campaignPlanForIdentity.value.calls.map((call) => `${call.tripleId}|${call.arm}`)).size;
+	const preflightRecord = isRecord(preflight) ? preflight : null;
+	const preflightManifest = preflightRecord !== null && isRecord(preflightRecord.manifestIdentity) ? preflightRecord.manifestIdentity : null;
+	const performance = preflightRecord !== null && isRecord(preflightRecord.performance) ? preflightRecord.performance : null;
+	const promptDepth = preflightRecord !== null && isRecord(preflightRecord.productionPromptDepth) ? preflightRecord.productionPromptDepth : null;
+	const maximumDepth = promptDepth?.maximum;
+	const validPromptDepth = typeof maximumDepth === "number" && Number.isInteger(maximumDepth) && maximumDepth > 0 && maximumDepth + 512 <= Number(contextTokens) && Array.isArray(promptDepth?.prompts) && promptDepth.prompts.length === expectedPromptShapes && promptDepth.prompts.every((sample) => isRecord(sample) && typeof sample.promptId === "string" && typeof sample.arm === "string" && Number.isInteger(sample.inputTokens) && Number(sample.inputTokens) > 0 && Number(sample.inputTokens) <= maximumDepth) && Math.max(...promptDepth.prompts.map((sample) => Number((sample as Record<string, unknown>).inputTokens))) === maximumDepth;
+	const expectedBenchmarks = [
+		{ label: "production-pp", promptTokens: maximumDepth, generationTokens: 0, depthTokens: 0 },
+		{ label: "pp512", promptTokens: 512, generationTokens: 0, depthTokens: 0 },
+		{ label: "tg64-at-production-depth", promptTokens: 0, generationTokens: 64, depthTokens: maximumDepth },
+	];
+	const validBenchmarks = performance !== null && Array.isArray(performance.benchmarks) && performance.benchmarks.length === 3 && performance.benchmarks.every((benchmark, index) => {
+		const expected = expectedBenchmarks[index];
+		return expected !== undefined && isRecord(benchmark) && benchmark.label === expected.label && isRecord(benchmark.metrics) && benchmark.metrics.promptTokens === expected.promptTokens && benchmark.metrics.generationTokens === expected.generationTokens && benchmark.metrics.depthTokens === expected.depthTokens && benchmark.metrics.keyType === pair.cache.keyType && benchmark.metrics.valueType === pair.cache.valueType && typeof benchmark.metrics.tokensPerSecond === "number" && Number.isFinite(benchmark.metrics.tokensPerSecond) && benchmark.metrics.tokensPerSecond > 0 && typeof benchmark.metrics.standardDeviationTokensPerSecond === "number" && benchmark.metrics.standardDeviationTokensPerSecond >= 0 && Number.isInteger(benchmark.metrics.sampleCount) && Number(benchmark.metrics.sampleCount) > 0;
+	});
+	const validRam = performance !== null && Array.isArray(performance.ramKiB) && performance.ramKiB.length === 4 && performance.ramKiB.every((sample) => isRecord(sample) && (sample.request === "cold" || sample.request === "warm") && typeof sample.vmRssKiB === "number" && sample.vmRssKiB >= 0 && typeof sample.vmHwmKiB === "number" && sample.vmHwmKiB >= sample.vmRssKiB);
+	const validVram = performance !== null && Array.isArray(performance.vramSamples) && performance.vramSamples.length > 0 && performance.vramSamples.every((sample) => isRecord(sample) && typeof sample.vramBytes === "number" && sample.vramBytes >= 0 && typeof sample.totalVramBytes === "number" && sample.totalVramBytes >= sample.vramBytes);
+	const validServerLatencies = preflightRecord !== null && isRecord(preflightRecord.server) && typeof preflightRecord.server.coldRequestMs === "number" && preflightRecord.server.coldRequestMs >= 0 && Array.isArray(preflightRecord.server.warmRequestMs) && preflightRecord.server.warmRequestMs.length === 3 && preflightRecord.server.warmRequestMs.every((latency) => typeof latency === "number" && Number.isFinite(latency) && latency >= 0);
+	if (preflightRecord === null || preflightRecord.formatVersion !== 2 || preflightRecord.kind !== "pair-preflight" || preflightRecord.pairId !== pairId.value || preflightRecord.endpoint !== pair.endpoint || !isRecord(preflightRecord.operation) || preflightRecord.operation.passed !== true || !isRecord(preflightRecord.server) || preflightRecord.server.passed !== true || performance?.passed !== true || preflightRecord.serverBinary !== binary || preflightRecord.modelPath !== modelPath || canonicalJson(preflightRecord.cache) !== canonicalJson(pair.cache) || canonicalJson(preflightRecord.executionIdentity) !== canonicalJson(boundIdentity.value) || preflightManifest?.campaignId !== manifest.value.campaignId || preflightManifest.stage !== manifest.value.stage || preflightManifest.corpusSha256 !== manifest.value.corpus.sha256 || preflightManifest.decisionSchemaSha256 !== manifest.value.decisionSchema.sha256 || preflightManifest.campaignPairIdentityDigest !== campaignPairIdentityDigest(campaignPlanForIdentity.value) || preflightManifest.plannedCalls !== campaignPlanForIdentity.value.calls.length || preflightManifest.distinctPromptShapes !== expectedPromptShapes || !validPromptDepth || !validServerLatencies || !validBenchmarks || !validRam || !validVram) {
 		return usage("preflight evidence does not prove this exact pair endpoint/binary/model/cache passed operation, server, and performance checks");
 	}
-	const binary = pair.serverConfiguration.binary;
-	const modelPath = pair.serverConfiguration.modelPath;
-	const contextTokens = pair.serverConfiguration.contextTokens;
-	if (typeof binary !== "string" || typeof modelPath !== "string" || !Number.isInteger(contextTokens) || Number(contextTokens) < 1_024) return usage("manifest server configuration lacks an explicit binary, model path, or integer context token limit");
 	const lifecyclePlan = planPairPreflight(plan.value, {
 		pairId: pairId.value,
-		modelPath,
-		cliBinary: binary,
-		serverBinary: binary,
-		benchBinary: binary,
+		modelPath: modelPath as string,
+		cliBinary: cliBinary as string,
+		serverBinary: binary as string,
+		benchBinary: benchBinary as string,
 		endpoint: pair.endpoint,
 		contextTokens: Number(contextTokens),
 		productionPromptDepth: 1,
 		cache: pair.cache,
 	});
 	if (!lifecyclePlan.ok) return lifecyclePlan;
-	for (const path of [resolve(runnerBin.value), resolve(runnerScript.value)]) {
+	for (const path of [runnerBin.value, runnerScript.value]) {
 		if (!isAbsolute(path)) return usage("runner binary and script must be explicit absolute paths");
 	}
-	const command = { executable: resolve(runnerBin.value), args: [resolve(runnerScript.value), "--manifest", manifestPath, "--pair", pairId.value] } satisfies CommandSpec;
 	const server = startManagedProcess(lifecyclePlan.value.server, MAX_COMMAND_OUTPUT_BYTES);
 	if (!server.ok) return server;
+	const warmupEvidencePath = join(dirname(manifestPath), `.warmup-${pairId.value}-${process.pid}.json`);
 	try {
 		const health = await waitForHealth(pair.endpoint, server.value);
 		if (!health.ok) return health;
+		const campaignPlan = await planCampaignPair({ manifestPath, pairId: pairId.value });
+		if (!campaignPlan.ok) return { ok: false, error: { kind: "process", message: campaignPlan.error.message } };
+		const warmCall = campaignPlan.value.calls[0];
+		if (warmCall === undefined) return usage("campaign plan has no warmup call");
+		const prompt = buildCampaignMessages(warmCall.triple, warmCall.arm);
+		const body = JSON.stringify({ model: pair.model.name, messages: prompt.messages, max_tokens: 512, temperature: warmCall.temperature, seed: warmCall.seed, json_schema: manifest.value.decisionSchema.value });
+		const requestUrl = new URL("v1/chat/completions", pair.endpoint.endsWith("/") ? pair.endpoint : `${pair.endpoint}/`).href;
+		const samples: Array<Readonly<{ valid: true; elapsedMs: number }>> = [];
+		for (let index = 0; index < 2; index += 1) {
+			const response = await fetchJson(requestUrl, { method: "POST", headers: { "content-type": "application/json" }, body }, PREFLIGHT_REQUEST_TIMEOUT_MS);
+			if (!response.ok) return response;
+			const validated = validateServerDecisionResponse(response.value.value);
+			if (!validated.ok) return validated;
+			samples.push({ valid: true, elapsedMs: response.value.elapsedMs });
+		}
+		await atomicWriteJson(warmupEvidencePath, {
+			formatVersion: 1,
+			kind: "campaign-warmup",
+			campaignPairIdentityDigest: campaignPairIdentityDigest(campaignPlan.value),
+			pairId: pairId.value,
+			endpoint: pair.endpoint,
+			createdAtUnixMs: Date.now(),
+			cold: samples[0],
+			warm: samples[1],
+		});
+		const command = { executable: runnerBin.value, args: [runnerScript.value, "--manifest", manifestPath, "--pair", pairId.value, "--warmup-evidence", warmupEvidencePath] } satisfies CommandSpec;
 		return await runBoundedCommand(command, { timeoutMs: 86_400_000, maximumOutputBytes: MAX_COMMAND_OUTPUT_BYTES });
 	} finally {
+		try { await unlink(warmupEvidencePath); } catch { /* Runner normally consumes this one-shot record. */ }
 		try { await server.value.stop(); } catch { /* The primary runner result is preserved. */ }
 	}
 }
@@ -776,6 +1110,32 @@ export async function main(args: readonly string[], io: CliIo = systemIo): Promi
 	return 0;
 }
 
+export function installOperatorSignalHandlers(io: CliIo = systemIo): () => void {
+	let cleaning = false;
+	const handlers = new Map<NodeJS.Signals, () => void>();
+	for (const [signal, exitCode] of [["SIGINT", 130], ["SIGTERM", 143]] as const) {
+		const handler = (): void => {
+			if (cleaning) return;
+			cleaning = true;
+			diag(io, "INFO", "signal-cleanup-start", { signal });
+			terminateOwnedProcessGroups().then(() => {
+				process.exitCode = exitCode;
+				diag(io, "INFO", "signal-cleanup-complete", { signal });
+			});
+		};
+		handlers.set(signal, handler);
+		process.on(signal, handler);
+	}
+	return () => {
+		for (const [signal, handler] of handlers) process.off(signal, handler);
+	};
+}
+
 if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href) {
-	main(process.argv.slice(2)).then((exitCode) => { process.exitCode = exitCode; });
+	const removeSignalHandlers = installOperatorSignalHandlers();
+	main(process.argv.slice(2)).then(async (exitCode) => {
+		removeSignalHandlers();
+		await terminateOwnedProcessGroups();
+		if (process.exitCode === undefined) process.exitCode = exitCode;
+	});
 }

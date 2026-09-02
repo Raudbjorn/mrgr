@@ -13,6 +13,7 @@ import {
 	validateCampaignCallRecord,
 	type CampaignManifest,
 	type CampaignPair,
+	type CampaignSkippedPair,
 	type CampaignPlan,
 } from "./runner.js";
 import {
@@ -73,6 +74,14 @@ export interface PairAggregate {
 	readonly quality: QualityMeasured | UnexecutedStage;
 }
 
+export interface SkippedPairAggregate {
+	readonly pairId: string;
+	readonly modelName: string;
+	readonly backend: string;
+	readonly compatibility: UnexecutedStage;
+	readonly quality: UnexecutedStage;
+}
+
 export interface ArmPairedComparison extends McNemarResult {
 	readonly arm: CampaignArm;
 }
@@ -122,6 +131,7 @@ export interface CampaignAggregate {
 		postWarmupRequestLimitMs: number;
 	}>;
 	readonly pairs: readonly PairAggregate[];
+	readonly skippedPairs: readonly SkippedPairAggregate[];
 	readonly comparisons: readonly ChallengerComparison[];
 	readonly selection: Readonly<{
 		alpha: number;
@@ -309,6 +319,21 @@ function validateCrossStage(compatibility: LoadedStage, quality: LoadedStage): R
 			return failure(`pair ${qualityPair.pairId} has mixed identity or conditions across stages`);
 		}
 	}
+	const compatibilitySkipped = new Map((left.skippedPairs ?? []).map((pair) => [pair.pairId, pair]));
+	const qualitySkipped = new Map((right.skippedPairs ?? []).map((pair) => [pair.pairId, pair]));
+	for (const skipped of compatibilitySkipped.values()) {
+		const next = qualitySkipped.get(skipped.pairId);
+		if (next === undefined || !equalJson(next, skipped)) return failure(`compatibility skip ${skipped.pairId} must remain explicit and identical in the quality manifest`);
+	}
+	for (const skipped of qualitySkipped.values()) {
+		if (compatibilitySkipped.has(skipped.pairId)) continue;
+		const compatibilityPair = left.pairs.find((pair) => pair.pairId === skipped.pairId);
+		if (compatibilityPair === undefined) return failure(`quality skip ${skipped.pairId} has no compatibility matrix identity`);
+		if (skipped.modelName !== compatibilityPair.model.name || skipped.backend !== compatibilityPair.runtime.backend) return failure(`quality skip ${skipped.pairId} does not match its compatibility model/backend identity`);
+	}
+	for (const compatibilityPair of left.pairs) {
+		if (!right.pairs.some((pair) => pair.pairId === compatibilityPair.pairId) && !qualitySkipped.has(compatibilityPair.pairId)) return failure(`quality manifest omits ${compatibilityPair.pairId} without explicit skipped evidence`);
+	}
 	return { ok: true, value: undefined };
 }
 
@@ -417,8 +442,6 @@ export async function aggregateCampaign(options: AggregateCampaignOptions): Prom
 	if (!compatibility.ok) return compatibility;
 	const quality = await loadStage(root, "quality");
 	if (!quality.ok) return quality;
-	const crossStage = validateCrossStage(compatibility.value, quality.value);
-	if (!crossStage.ok) return crossStage;
 	const qualityPairIds = new Set(quality.value.manifest.pairs.map((pair) => pair.pairId));
 	for (const pair of compatibility.value.manifest.pairs) {
 		if (!qualityPairIds.has(pair.pairId)) {
@@ -427,8 +450,11 @@ export async function aggregateCampaign(options: AggregateCampaignOptions): Prom
 			if (orphan.value) return failure(`quality record file exists for manifest-absent pair ${pair.pairId}`);
 		}
 	}
+	const crossStage = validateCrossStage(compatibility.value, quality.value);
+	if (!crossStage.ok) return crossStage;
 
 	const pairs: PairAggregate[] = [];
+	const qualitySkippedById = new Map((quality.value.manifest.skippedPairs ?? []).map((pair) => [pair.pairId, pair]));
 	for (const declaredPair of compatibility.value.manifest.pairs) {
 		const compatibilityPair = compatibility.value.pairs.get(declaredPair.pairId)!;
 		const compatibilityMeasured = measuredCompatibility(compatibilityPair);
@@ -436,7 +462,7 @@ export async function aggregateCampaign(options: AggregateCampaignOptions): Prom
 		const qualityPair = quality.value.pairs.get(declaredPair.pairId);
 		let qualityValue: QualityMeasured | UnexecutedStage;
 		if (qualityPair === undefined) {
-			qualityValue = { status: "unexecuted", reason: "absent-from-quality-manifest" };
+			qualityValue = { status: "unexecuted", reason: qualitySkippedById.get(declaredPair.pairId)!.reason };
 		} else {
 			if (!compatibilityMeasured.value.hardGates.passed) return failure(`quality pair ${declaredPair.pairId} did not pass its complete compatibility gate`);
 			const measured = measuredQuality(qualityPair);
@@ -454,6 +480,13 @@ export async function aggregateCampaign(options: AggregateCampaignOptions): Prom
 		});
 	}
 	pairs.sort((left, right) => compareCodeUnits(left.pairId, right.pairId));
+	const skippedPairs: SkippedPairAggregate[] = (compatibility.value.manifest.skippedPairs ?? []).map((pair: CampaignSkippedPair) => ({
+		pairId: pair.pairId,
+		modelName: pair.modelName,
+		backend: pair.backend,
+		compatibility: { status: "unexecuted", reason: pair.reason },
+		quality: { status: "unexecuted", reason: pair.reason },
+	} satisfies SkippedPairAggregate)).sort((left, right) => compareCodeUnits(left.pairId, right.pairId));
 	const incumbentId = compatibility.value.manifest.incumbentPairId;
 	const incumbentStage = quality.value.pairs.get(incumbentId);
 	const incumbentAggregate = pairs.find((pair) => pair.pairId === incumbentId);
@@ -542,6 +575,7 @@ export async function aggregateCampaign(options: AggregateCampaignOptions): Prom
 			postWarmupRequestLimitMs: compatibility.value.manifest.postWarmupRequestLimitMs,
 		},
 		pairs,
+		skippedPairs,
 		comparisons,
 		selection: {
 			alpha: SELECTION_ALPHA,
@@ -596,6 +630,7 @@ export function renderCampaignReport(aggregate: CampaignAggregate): string {
 			: `${pair.quality.overall.calls} measured; ${pair.quality.overall.correct} correct / ${pair.quality.overall.wrong} wrong / ${pair.quality.overall.halt} halt`;
 		return `| ${pair.pairId} | ${compatibility} | ${quality} |`;
 	});
+	const skippedRows = aggregate.skippedPairs.map((pair) => `| ${pair.pairId} | ${pair.modelName} | ${pair.backend} | ${pair.compatibility.reason} |`);
 	const perArmRows = aggregate.pairs.flatMap((pair) => {
 		const quality = pair.quality;
 		return quality.status === "unexecuted" ? [] : CAMPAIGN_ARMS.map((arm) => {
@@ -635,6 +670,14 @@ export function renderCampaignReport(aggregate: CampaignAggregate): string {
 		"| pair | compatibility | quality |",
 		"| --- | --- | --- |",
 		...rows,
+		"",
+		"### Explicit matrix skips",
+		"",
+		"Unsupported or unavailable matrix cells remain evidence; they are not missing data.",
+		"",
+		"| pair | model | backend | reason |",
+		"| --- | --- | --- | --- |",
+		...skippedRows,
 		"",
 		"## Per-arm quality counts",
 		"",

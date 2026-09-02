@@ -15,6 +15,7 @@ import {
 	type CampaignManifest,
 } from "../../../../evidence/h0/adjudicator-selection/index.js";
 import { main as aggregateMain } from "../../../../evidence/h0/_adjudicator_selection_aggregate.js";
+import { canonicalStageCompletion, validateCanonicalSelectionAggregateEvidence, validateCanonicalStageCompletionEvidence } from "../../../../evidence/h0/_adjudicator_selection_operator.js";
 
 const temporaryDirectories: string[] = [];
 
@@ -72,8 +73,11 @@ function campaignPair(pairId: string): CampaignManifest["pairs"][number] {
 interface FixtureOptions {
 	readonly compatibilityPairs?: readonly string[];
 	readonly qualityPairs?: readonly string[];
+	readonly compatibilitySkippedPairs?: CampaignManifest["skippedPairs"];
+	readonly qualitySkippedPairs?: CampaignManifest["skippedPairs"];
 	readonly decision?: (stage: "compatibility" | "quality", pairId: string, ordinal: number) => "keep_ours" | "keep_theirs" | "compose" | "halt";
 	readonly latencyMs?: (stage: "compatibility" | "quality", pairId: string, ordinal: number) => number;
+	readonly allWarm?: boolean;
 }
 
 async function writeCampaignFixture(options: FixtureOptions = {}): Promise<{
@@ -101,6 +105,7 @@ async function writeCampaignFixture(options: FixtureOptions = {}): Promise<{
 			postWarmupRequestLimitMs: 90_000,
 			incumbentPairId: "incumbent",
 			pairs: pairIds.map(campaignPair),
+			...((stage === "compatibility" ? options.compatibilitySkippedPairs : options.qualitySkippedPairs) === undefined ? {} : { skippedPairs: stage === "compatibility" ? options.compatibilitySkippedPairs : options.qualitySkippedPairs }),
 		};
 		const manifestPath = join(directory, "manifest.json");
 		await writeFile(manifestPath, JSON.stringify(manifest, null, 2) + "\n");
@@ -128,7 +133,7 @@ async function writeCampaignFixture(options: FixtureOptions = {}): Promise<{
 					repeat: call.repeat,
 					temperature: call.temperature,
 					seed: call.seed,
-					timings: { totalMs: options.latencyMs?.(stage, pairId, ordinal) ?? (pairId === "challenger-b" ? 10 : 20), warm: ordinal !== 0 },
+					timings: { totalMs: options.latencyMs?.(stage, pairId, ordinal) ?? (pairId === "challenger-b" ? 10 : 20), warm: options.allWarm === true || ordinal !== 0 },
 					tokens: { input: 100, output: 10 },
 					decision: { decision: decisionKind, reason: "fixture" },
 					citations: [],
@@ -150,6 +155,72 @@ afterEach(async () => {
 });
 
 describe("adjudicator-selection campaign aggregation", () => {
+	it("preserves the two production-template OpenVINO skips in stable JSON and Markdown", async () => {
+		const templatePath = fileURLToPath(new URL("../../../../evidence/h0/adjudicator-selection/manifest.compatibility.template.json", import.meta.url));
+		const template = JSON.parse(await readFile(templatePath, "utf8")) as CampaignManifest;
+		const fixture = await writeCampaignFixture({ compatibilitySkippedPairs: template.skippedPairs, qualitySkippedPairs: template.skippedPairs });
+
+		const result = await aggregateCampaign({ campaignRoot: fixture.root });
+
+		if (!result.ok) throw new Error(result.error.message);
+		expect(result.value.skippedPairs).toEqual([
+			{
+				pairId: "gpt-oss-20b-openvino-stateless",
+				modelName: "gpt-oss-20b",
+				backend: "openvino-stateless",
+				compatibility: { status: "unexecuted", reason: expect.stringContaining("Unsupported") },
+				quality: { status: "unexecuted", reason: expect.stringContaining("Unsupported") },
+			},
+			{
+				pairId: "incumbent-qwen3-coder-30b-a3b-openvino-stateless",
+				modelName: "Qwen3-Coder-30B-A3B-Instruct-UD-Q3_K_XL",
+				backend: "openvino-stateless",
+				compatibility: { status: "unexecuted", reason: expect.stringContaining("Unsupported") },
+				quality: { status: "unexecuted", reason: expect.stringContaining("Unsupported") },
+			},
+		]);
+		expect(JSON.parse(stableAggregateJson(result.value)).skippedPairs).toHaveLength(2);
+		expect(renderCampaignReport(result.value)).toContain("gpt-oss-20b-openvino-stateless");
+		expect(renderCampaignReport(result.value)).toContain("incumbent-qwen3-coder-30b-a3b-openvino-stateless");
+	});
+
+	it("rejects a compatibility skip that disappears from the quality manifest", async () => {
+		const skippedPairs = [{ pairId: "unsupported-openvino", modelName: "unsupported-model", backend: "openvino-stateless", reason: "unsupported by pinned runtime" }];
+		const fixture = await writeCampaignFixture({ compatibilitySkippedPairs: skippedPairs, qualitySkippedPairs: [] });
+
+		const result = await aggregateCampaign({ campaignRoot: fixture.root });
+
+		expect(result).toMatchObject({ ok: false, error: { kind: "startup", message: expect.stringContaining("unsupported-openvino") } });
+	});
+
+	it("rejects stale, fabricated, and cross-campaign Turbo selection aggregates against current records", async () => {
+		const fixture = await writeCampaignFixture({ allWarm: true });
+		const current = await aggregateCampaign({ campaignRoot: fixture.root });
+		if (!current.ok) throw new Error(current.error.message);
+		expect(validateCanonicalSelectionAggregateEvidence(Buffer.from(stableAggregateJson(current.value)), current.value)).toMatchObject({ ok: true });
+		const variants = [
+			{ ...current.value, stableHashSha256: "0".repeat(64) },
+			{ ...current.value, campaign: { ...current.value.campaign, campaignId: "stale-other-campaign" } },
+			{ ...current.value, selection: { ...current.value.selection, winnerPairId: "fabricated-winner" } },
+		];
+		for (const variant of variants) expect(validateCanonicalSelectionAggregateEvidence(Buffer.from(stableAggregateJson(variant)), current.value)).toMatchObject({ ok: false });
+	});
+
+	it("binds completion authorization to the exact current 270-record quality set", async () => {
+		const fixture = await writeCampaignFixture({ allWarm: true });
+		const plan = await planCampaignPair({ manifestPath: join(fixture.root, "quality", "manifest.json"), pairId: "challenger-a" });
+		if (!plan.ok) throw new Error(plan.error.message);
+		const current = await canonicalStageCompletion(plan.value);
+		if (!current.ok) throw new Error(current.error.message);
+		expect(current.value).toMatchObject({ calls: 270, complete: true, recordSetSha256: expect.stringMatching(/^[a-f0-9]{64}$/), stableHashSha256: expect.stringMatching(/^[a-f0-9]{64}$/) });
+		expect(validateCanonicalStageCompletionEvidence(current.value, current.value)).toMatchObject({ ok: true });
+		for (const stale of [
+			{ ...current.value, recordSetSha256: "0".repeat(64) },
+			{ ...current.value, stableHashSha256: "0".repeat(64) },
+			{ ...current.value, campaign: { ...(current.value.campaign as Record<string, unknown>), campaignId: "other-campaign" } },
+		]) expect(validateCanonicalStageCompletionEvidence(stale, current.value)).toMatchObject({ ok: false });
+	});
+
 	it("rejects an incomplete started pair instead of labelling it unexecuted", async () => {
 		const fixture = await writeCampaignFixture();
 		const path = fixture.recordPaths["quality/challenger-a"]!;
@@ -361,6 +432,7 @@ describe("adjudicator-selection campaign aggregation", () => {
 		const fixture = await writeCampaignFixture({
 			compatibilityPairs: ["incumbent", "challenger-a"],
 			qualityPairs: ["incumbent"],
+			qualitySkippedPairs: [{ pairId: "challenger-a", modelName: "challenger-a-model", backend: "vulkan", reason: "compatibility hard gate failed" }],
 		});
 
 		const result = await aggregateCampaign({ campaignRoot: fixture.root });
@@ -369,7 +441,7 @@ describe("adjudicator-selection campaign aggregation", () => {
 		if (!result.ok) return;
 		expect(result.value.pairs.find((pair) => pair.pairId === "challenger-a")?.quality).toEqual({
 			status: "unexecuted",
-			reason: "absent-from-quality-manifest",
+			reason: "compatibility hard gate failed",
 		});
 		expect(result.value.comparisons).toHaveLength(0);
 	});

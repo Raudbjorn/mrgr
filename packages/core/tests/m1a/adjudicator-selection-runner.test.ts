@@ -7,13 +7,14 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 
 import {
+	campaignPairIdentityDigest,
 	planCampaignPair,
 	runCampaignPair,
 	type CampaignManifest,
 } from "../../../../evidence/h0/adjudicator-selection/runner.js";
 import { buildCampaignMessages } from "../../../../evidence/h0/adjudicator-selection/prompts.js";
 import { main as campaignRunnerMain } from "../../../../evidence/h0/_adjudicator_selection_runner.js";
-import { CAMPAIGN_ARMS } from "../../../../evidence/h0/adjudicator-selection/types.js";
+import { CAMPAIGN_ARMS, type CampaignCallRecord } from "../../../../evidence/h0/adjudicator-selection/types.js";
 
 const temporaryDirectories: string[] = [];
 
@@ -317,6 +318,53 @@ describe("adjudicator selection campaign runner", () => {
 			if (!first.ok || !incumbent.ok) return;
 			expect(first.value.recordPath).not.toBe(incumbent.value.recordPath);
 			expect(server.bodies).toHaveLength(36);
+		} finally {
+			await server.close();
+		}
+	});
+
+	it("never labels direct runner calls warm without consumed operator warmup evidence", async () => {
+		const directory = await fixtureDirectory();
+		const server = await fixtureServer();
+		try {
+			const { manifestPath } = await writeFixtureManifest(directory, "compatibility", server.endpoint);
+			const result = await runCampaignPair({ manifestPath, pairId: "challenger" });
+			if (!result.ok) throw new Error(result.error.message);
+			const records = (await readFile(result.value.recordPath, "utf8")).trimEnd().split("\n").map((line) => JSON.parse(line) as CampaignCallRecord);
+			expect(records).toHaveLength(18);
+			expect(records.every((record) => record.timings.warm === false)).toBe(true);
+		} finally {
+			await server.close();
+		}
+	});
+
+	it("labels calls warm only after consuming fresh exact cold/warm operator evidence", async () => {
+		const directory = await fixtureDirectory();
+		const server = await fixtureServer();
+		try {
+			const { manifestPath } = await writeFixtureManifest(directory, "compatibility", server.endpoint);
+			const planned = await planCampaignPair({ manifestPath, pairId: "challenger" });
+			if (!planned.ok) throw new Error(planned.error.message);
+			const warmupEvidencePath = join(directory, "warmup.json");
+			const evidence = {
+				formatVersion: 1,
+				kind: "campaign-warmup",
+				campaignPairIdentityDigest: campaignPairIdentityDigest(planned.value),
+				pairId: "challenger",
+				endpoint: server.endpoint,
+				createdAtUnixMs: Date.now(),
+				cold: { valid: true, elapsedMs: 10 },
+				warm: { valid: true, elapsedMs: 5 },
+			};
+			await writeFile(warmupEvidencePath, `${JSON.stringify(evidence)}\n`);
+			const result = await runCampaignPair({ manifestPath, pairId: "challenger", warmupEvidencePath });
+			if (!result.ok) throw new Error(result.error.message);
+			const records = (await readFile(result.value.recordPath, "utf8")).trimEnd().split("\n").map((line) => JSON.parse(line) as CampaignCallRecord);
+			expect(records.every((record) => record.timings.warm === true)).toBe(true);
+			await expect(readFile(warmupEvidencePath)).rejects.toMatchObject({ code: "ENOENT" });
+
+			await writeFile(warmupEvidencePath, `${JSON.stringify({ ...evidence, createdAtUnixMs: Date.now() - 300_001 })}\n`);
+			expect(await runCampaignPair({ manifestPath, pairId: "incumbent", warmupEvidencePath })).toMatchObject({ ok: false, error: { kind: "startup" } });
 		} finally {
 			await server.close();
 		}

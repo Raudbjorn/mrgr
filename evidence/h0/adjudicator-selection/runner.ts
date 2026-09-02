@@ -18,6 +18,7 @@ export const CAMPAIGN_MANIFEST_MAX_BYTES = 1_048_576;
 export const CAMPAIGN_DECISION_SCHEMA_MAX_BYTES = 1_048_576;
 export const CAMPAIGN_CORPUS_MAX_BYTES = 134_217_728;
 export const CAMPAIGN_RECORDS_MAX_BYTES = 33_554_432;
+export const CAMPAIGN_WARMUP_EVIDENCE_MAX_BYTES = 65_536;
 export const PINNED_RUNTIME_REPOSITORY = "https://github.com/Raudbjorn/ggml-llama.cpp";
 export const PINNED_RUNTIME_COMMIT = "ca41ef399ad791c53e17c5bccc92aa5663287bf4";
 const SECRET_KEY = /(?:api[-_]?key|authorization|password|secret|(?:access|auth|bearer|id|refresh|session)[-_]?token|(?:^|[-_])token(?:$|[-_]))/i;
@@ -88,6 +89,8 @@ export interface RunCampaignPairOptions {
 	readonly fetchImpl?: typeof fetch;
 	/** Injectable only so lock recovery can be verified without host /proc state. */
 	readonly processIdentityReader?: ProcessIdentityReader;
+	/** One-shot operator evidence that the exact server/pair was warmed. */
+	readonly warmupEvidencePath?: string;
 }
 
 export interface CampaignRunSummary {
@@ -407,6 +410,49 @@ export function campaignIdentityDigest(plan: CampaignPlan, call: PlannedCall): s
 	}));
 }
 
+export function campaignPairIdentityDigest(plan: CampaignPlan): string {
+	return sha256(canonicalJson({
+		campaign: {
+			campaignId: plan.manifest.campaignId,
+			stage: plan.manifest.stage,
+			seed: plan.manifest.seed,
+			postWarmupRequestLimitMs: plan.manifest.postWarmupRequestLimitMs,
+			corpus: plan.manifest.corpus,
+			decisionSchema: { path: plan.manifest.decisionSchema.path, sha256: plan.manifest.decisionSchema.sha256 },
+			...(plan.manifest.skippedPairs === undefined ? {} : { skippedPairs: plan.manifest.skippedPairs }),
+		},
+		pair: plan.pair,
+		calls: plan.calls.map((call) => ({ tripleId: call.tripleId, arm: call.arm, repeat: call.repeat, temperature: call.temperature, seed: call.seed })),
+	}));
+}
+
+interface WarmupEvidence {
+	readonly formatVersion: 1;
+	readonly kind: "campaign-warmup";
+	readonly campaignPairIdentityDigest: string;
+	readonly pairId: string;
+	readonly endpoint: string;
+	readonly createdAtUnixMs: number;
+	readonly cold: Readonly<{ valid: true; elapsedMs: number }>;
+	readonly warm: Readonly<{ valid: true; elapsedMs: number }>;
+}
+
+async function consumeWarmupEvidence(path: string, plan: CampaignPlan): Promise<Result<true>> {
+	if (!isAbsolute(path)) return failure("startup", "warmup evidence path must be absolute");
+	const bytes = await readBoundedCampaignFile(path, CAMPAIGN_WARMUP_EVIDENCE_MAX_BYTES, "warmup evidence");
+	if (!bytes.ok) return bytes;
+	let value: unknown;
+	try { value = JSON.parse(bytes.value.toString("utf8")); } catch { return failure("startup", "warmup evidence is not valid JSON"); }
+	if (!isRecord(value) || !exactKeys(value, ["formatVersion", "kind", "campaignPairIdentityDigest", "pairId", "endpoint", "createdAtUnixMs", "cold", "warm"]) || value.formatVersion !== 1 || value.kind !== "campaign-warmup" || value.campaignPairIdentityDigest !== campaignPairIdentityDigest(plan) || value.pairId !== plan.pair.pairId || value.endpoint !== plan.pair.endpoint || !Number.isInteger(value.createdAtUnixMs)) return failure("startup", "warmup evidence does not identify the exact current campaign pair");
+	const now = Date.now();
+	if (Number(value.createdAtUnixMs) > now + 5_000 || now - Number(value.createdAtUnixMs) > 300_000) return failure("startup", "warmup evidence is stale or future-dated");
+	for (const [label, sample] of [["cold", value.cold], ["warm", value.warm]] as const) {
+		if (!isRecord(sample) || !exactKeys(sample, ["valid", "elapsedMs"]) || sample.valid !== true || typeof sample.elapsedMs !== "number" || !Number.isFinite(sample.elapsedMs) || sample.elapsedMs < 0) return failure("startup", `warmup evidence has an invalid ${label} request`);
+	}
+	try { unlinkSync(path); } catch (error) { return failure("startup", `could not consume one-shot warmup evidence: ${(error as Error).message}`); }
+	return { ok: true, value: true };
+}
+
 function exactKeys(value: Record<string, unknown>, keys: readonly string[]): boolean {
 	const actual = Object.keys(value).sort();
 	return actual.length === keys.length && actual.every((key, index) => key === [...keys].sort()[index]);
@@ -559,7 +605,7 @@ async function boundedText(response: Response, signal: AbortSignal): Promise<Res
 	return { ok: true, value: new TextDecoder().decode(merged) };
 }
 
-async function executeCall(plan: CampaignPlan, call: PlannedCall, fetchImpl: typeof fetch): Promise<CampaignCallRecord> {
+async function executeCall(plan: CampaignPlan, call: PlannedCall, fetchImpl: typeof fetch, warm: boolean): Promise<CampaignCallRecord> {
 	const started = Date.now();
 	const prompt = buildCampaignMessages(call.triple, call.arm);
 	const controller = new AbortController();
@@ -616,7 +662,7 @@ async function executeCall(plan: CampaignPlan, call: PlannedCall, fetchImpl: typ
 	return {
 		campaignId: plan.manifest.campaignId, pairId: plan.pair.pairId, identityDigest: campaignIdentityDigest(plan, call), model: plan.pair.model, runtime: recordRuntime(plan.pair), cache: plan.pair.cache, serverConfiguration: plan.pair.serverConfiguration,
 		promptId: `${call.tripleId}|${call.arm}`, tripleId: call.tripleId, arm: call.arm, repeat: call.repeat, temperature: call.temperature, seed: call.seed,
-		timings: { totalMs: Date.now() - started, warm: true }, tokens: { input, output }, decision, citations, schemaValid, answerSourceChannel, failure: callFailure,
+		timings: { totalMs: Date.now() - started, warm }, tokens: { input, output }, decision, citations, schemaValid, answerSourceChannel, failure: callFailure,
 	};
 }
 
@@ -639,10 +685,16 @@ export async function runCampaignPair(options: RunCampaignPairOptions): Promise<
 		}
 		let completed = 0;
 		let skipped = 0;
+		let warm = false;
+		if (options.warmupEvidencePath !== undefined) {
+			const evidence = await consumeWarmupEvidence(options.warmupEvidencePath, plan);
+			if (!evidence.ok) return evidence;
+			warm = true;
+		}
 		const fetchImpl = options.fetchImpl ?? fetch;
 		for (const call of plan.calls) {
 			if (existing.value.has(campaignRecordKey(call))) { skipped += 1; continue; }
-			const record = await executeCall(plan, call, fetchImpl);
+			const record = await executeCall(plan, call, fetchImpl, warm);
 			try { appendJsonl(recordPath, record); } catch (error) { return failure("startup", `could not append campaign record: ${(error as Error).message}`); }
 			completed += 1;
 		}

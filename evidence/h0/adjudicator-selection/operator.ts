@@ -1,8 +1,10 @@
 import { spawn } from "node:child_process";
 import { open } from "node:fs/promises";
-import { isAbsolute, join } from "node:path";
+import { basename, isAbsolute, join, normalize } from "node:path";
 
-import { readBoundedCampaignFile, PINNED_RUNTIME_COMMIT, PINNED_RUNTIME_REPOSITORY } from "./runner.js";
+import { validateDecision } from "./decision.js";
+import { normalizeResponse } from "./response.js";
+import { readBoundedCampaignFile, PINNED_RUNTIME_COMMIT, PINNED_RUNTIME_REPOSITORY, type CampaignManifest } from "./runner.js";
 
 const OPERATOR_PLAN_MAX_BYTES = 1_048_576;
 const BACKENDS = ["sycl", "vulkan", "openvino-stateless"] as const;
@@ -79,6 +81,25 @@ export interface RuntimeBuildCommands {
 	readonly build: CommandSpec;
 }
 
+export interface BenchmarkExpectation {
+	readonly promptTokens: number;
+	readonly generationTokens: number;
+	readonly depthTokens: number;
+	readonly keyType: string;
+	readonly valueType: string;
+}
+
+export interface BenchmarkMetrics extends BenchmarkExpectation {
+	readonly tokensPerSecond: number;
+	readonly standardDeviationTokensPerSecond: number;
+	readonly sampleCount: number;
+}
+
+export interface GpuMemorySample {
+	readonly vramBytes: number;
+	readonly totalVramBytes: number;
+}
+
 export interface PairPreflightPlan {
 	readonly operation: CommandSpec;
 	readonly server: CommandSpec;
@@ -117,6 +138,81 @@ function isPlainHttpLoopback(value: string): boolean {
 	} catch {
 		return false;
 	}
+}
+
+const PROTECTED_OUTPUT_ROOTS = ["/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/opt", "/proc", "/run", "/sbin", "/srv", "/sys", "/usr", "/var"] as const;
+
+export function validateSafeOperatorPath(rawPath: string, label: string): OperatorResult<string> {
+	if (!isAbsolute(rawPath) || rawPath.includes("\0")) return failure("usage", `${label} must be an explicit absolute path`);
+	const path = normalize(rawPath);
+	if (PROTECTED_OUTPUT_ROOTS.some((root) => path === root || path.startsWith(`${root}/`))) return failure("usage", `${label} must not be inside a protected system root`);
+	return { ok: true, value: path };
+}
+
+export function serializeBoundedJson(value: unknown, maximumBytes: number): OperatorResult<Buffer> {
+	if (!Number.isInteger(maximumBytes) || maximumBytes < 1) return failure("usage", "JSON byte limit must be a positive integer");
+	let bytes: Buffer;
+	try { bytes = Buffer.from(`${JSON.stringify(value, null, 2)}\n`, "utf8"); }
+	catch (error) { return failure("process", `evidence is not JSON serializable: ${(error as Error).message}`); }
+	if (bytes.byteLength > maximumBytes) return failure("output-limit", `serialized evidence exceeds ${maximumBytes} bytes`, { actualBytes: bytes.byteLength });
+	return { ok: true, value: bytes };
+}
+
+export function parseBenchmarkMetrics(output: string, expected: BenchmarkExpectation): OperatorResult<BenchmarkMetrics> {
+	for (const line of output.split(/\r?\n/).filter((entry) => entry.trim() !== "")) {
+		let value: unknown;
+		try { value = JSON.parse(line); } catch { continue; }
+		if (!isRecord(value) || value.n_prompt !== expected.promptTokens || value.n_gen !== expected.generationTokens || value.n_depth !== expected.depthTokens || value.type_k !== expected.keyType || value.type_v !== expected.valueType) continue;
+		if (typeof value.avg_ts !== "number" || !Number.isFinite(value.avg_ts) || value.avg_ts <= 0 || typeof value.stddev_ts !== "number" || !Number.isFinite(value.stddev_ts) || value.stddev_ts < 0 || !Array.isArray(value.samples_ts) || value.samples_ts.length < 1 || !value.samples_ts.every((sample) => typeof sample === "number" && Number.isFinite(sample) && sample > 0)) return failure("process", "llama-bench JSONL row has invalid numeric metrics");
+		return { ok: true, value: { ...expected, tokensPerSecond: value.avg_ts, standardDeviationTokensPerSecond: value.stddev_ts, sampleCount: value.samples_ts.length } };
+	}
+	return failure("process", "llama-bench output lacks the exact requested cache and workload row");
+}
+
+function bytesValue(value: unknown): number | null {
+	if (typeof value === "number" && Number.isFinite(value) && value >= 0) return value;
+	if (isRecord(value) && typeof value.value === "number" && Number.isFinite(value.value) && value.value >= 0 && typeof value.unit === "string") {
+		const multiplier = value.unit === "B" ? 1 : value.unit === "KiB" ? 1024 : value.unit === "MiB" ? 1_048_576 : value.unit === "GiB" ? 1_073_741_824 : null;
+		return multiplier === null ? null : value.value * multiplier;
+	}
+	return null;
+}
+
+export function parseGpuMemorySamples(output: string): OperatorResult<readonly GpuMemorySample[]> {
+	let parsed: unknown;
+	try { parsed = JSON.parse(output); } catch { return failure("process", "GPU sampler output is not valid JSON"); }
+	const entries = Array.isArray(parsed) ? parsed : [parsed];
+	const samples: GpuMemorySample[] = [];
+	for (const entry of entries) {
+		if (!isRecord(entry) || !isRecord(entry["physical-memory"])) continue;
+		let used = 0;
+		let total = 0;
+		let regions = 0;
+		for (const region of Object.values(entry["physical-memory"])) {
+			if (!isRecord(region)) continue;
+			const regionUsed = bytesValue(region.used);
+			const regionTotal = bytesValue(region.total);
+			if (regionUsed === null || regionTotal === null || regionUsed > regionTotal) continue;
+			used += regionUsed;
+			total += regionTotal;
+			regions += 1;
+		}
+		if (regions > 0 && Number.isSafeInteger(used) && Number.isSafeInteger(total)) samples.push({ vramBytes: used, totalVramBytes: total });
+	}
+	return samples.length === 0 ? failure("process", "GPU sampler output has no numeric physical-memory sample") : { ok: true, value: samples };
+}
+
+export function validateServerDecisionResponse(value: unknown): OperatorResult<Readonly<{ channel: "content" | "reasoning_content"; decision: Readonly<{ decision: "keep_ours" | "keep_theirs" | "compose" | "halt"; reason: string }>; inputTokens: number; outputTokens: number }>> {
+	if (!isRecord(value) || !Array.isArray(value.choices) || value.choices.length !== 1 || !isRecord(value.choices[0]) || !isRecord(value.choices[0].message) || !isRecord(value.usage) || !Number.isInteger(value.usage.prompt_tokens) || Number(value.usage.prompt_tokens) < 0 || !Number.isInteger(value.usage.completion_tokens) || Number(value.usage.completion_tokens) < 0) return failure("process", "server response lacks one choice and numeric token usage");
+	const message = value.choices[0].message;
+	if (typeof message.content === "string" && message.content.trim() !== "" && typeof message.reasoning_content === "string" && message.reasoning_content.trim() !== "") return failure("process", "server response ambiguously populated both supported channels");
+	const normalized = normalizeResponse({ message });
+	if (!normalized.ok) return failure("process", normalized.error.message);
+	let parsed: unknown;
+	try { parsed = JSON.parse(normalized.value.text); } catch { return failure("process", "server response channel is not one JSON decision"); }
+	const decision = validateDecision(parsed);
+	if (!decision.ok) return failure("process", decision.error.message);
+	return { ok: true, value: { channel: normalized.value.channel, decision: decision.value, inputTokens: Number(value.usage.prompt_tokens), outputTokens: Number(value.usage.completion_tokens) } };
 }
 
 export function validateOperatorPlan(value: unknown): OperatorResult<OperatorPlan> {
@@ -164,6 +260,26 @@ export function validateOperatorPlan(value: unknown): OperatorResult<OperatorPla
 	return { ok: true, value: value as unknown as OperatorPlan };
 }
 
+export function validateManifestMatrix(plan: OperatorPlan, manifest: CampaignManifest): OperatorResult<true> {
+	const validated = validateOperatorPlan(plan);
+	if (!validated.ok) return validated;
+	const pairs = new Map(manifest.pairs.map((pair) => [pair.pairId, pair]));
+	const skips = new Map((manifest.skippedPairs ?? []).map((pair) => [pair.pairId, pair]));
+	if (pairs.size + skips.size !== plan.matrix.length) return failure("usage", "manifest must represent all twelve matrix rows as runnable pairs or explicit skips");
+	for (const row of plan.matrix) {
+		const candidate = plan.candidates.find((entry) => entry.candidateId === row.candidateId)!;
+		const pair = pairs.get(row.pairId);
+		const skip = skips.get(row.pairId);
+		if ((pair === undefined) === (skip === undefined)) return failure("usage", `matrix row ${row.pairId} must appear exactly once`);
+		if (pair !== undefined) {
+			if (row.disposition === "skip" || pair.model.name !== candidate.modelName || pair.model.ggufQuant !== candidate.ggufQuant || pair.model.ggufMetadata.source !== candidate.ggufSource || pair.runtime.backend !== row.backend) return failure("usage", `runnable matrix row ${row.pairId} has the wrong model, source, quant, backend, or support disposition`);
+		} else if (skip !== undefined) {
+			if (skip.modelName !== candidate.modelName || skip.backend !== row.backend || skip.reason.trim() === "") return failure("usage", `skipped matrix row ${row.pairId} has the wrong model/backend identity or no reason`);
+		}
+	}
+	return { ok: true, value: true };
+}
+
 export async function loadOperatorPlan(path: string): Promise<OperatorResult<OperatorPlan>> {
 	const bytes = await readBoundedCampaignFile(path, OPERATOR_PLAN_MAX_BYTES, "operator plan");
 	if (!bytes.ok) return failure("operator-plan", bytes.error.message, bytes.error.details);
@@ -178,12 +294,26 @@ export function buildRuntimeCommands(plan: OperatorPlan, options: {
 	readonly buildRoot: string;
 	readonly backend: BuildBackend;
 	readonly jobs: number;
+	readonly cCompiler?: string;
+	readonly cxxCompiler?: string;
+	readonly oneapiRoot?: string;
 }): OperatorResult<RuntimeBuildCommands> {
 	const validated = validateOperatorPlan(plan);
 	if (!validated.ok) return validated;
 	if (!isAbsolute(options.sourceRepository) || !isAbsolute(options.buildRoot)) return failure("usage", "source repository and build root must be absolute paths");
 	if (!BUILD_BACKENDS.includes(options.backend) || !Number.isInteger(options.jobs) || options.jobs < 1 || options.jobs > 64) return failure("usage", "backend must be sycl/vulkan/openvino and jobs must be an integer from 1 to 64");
+	const compilerValues = [options.cCompiler, options.cxxCompiler, options.oneapiRoot];
+	if (options.backend === "sycl" && compilerValues.some((value) => value === undefined)) return failure("usage", "SYCL builds require explicit icx, icpx, and oneAPI root paths");
+	if (compilerValues.some((value) => value !== undefined) && (options.cCompiler === undefined || options.cxxCompiler === undefined || options.oneapiRoot === undefined || !isAbsolute(options.cCompiler) || !isAbsolute(options.cxxCompiler) || !isAbsolute(options.oneapiRoot) || basename(options.cCompiler) !== "icx" || basename(options.cxxCompiler) !== "icpx")) return failure("usage", "compiler configuration requires absolute icx, icpx, and oneAPI root paths");
 	const buildDirectory = join(options.buildRoot, `${options.backend}-release-${plan.runtime.commit.slice(0, 12)}`);
+	const oneapiEnvironment = options.oneapiRoot === undefined ? undefined : {
+		ONEAPI_ROOT: options.oneapiRoot,
+		CMPLR_ROOT: join(options.oneapiRoot, "compiler", "latest"),
+		MKLROOT: join(options.oneapiRoot, "mkl", "latest"),
+		TBBROOT: join(options.oneapiRoot, "tbb", "latest"),
+		CC: options.cCompiler!,
+		CXX: options.cxxCompiler!,
+	};
 	const enabled = {
 		sycl: options.backend === "sycl" ? "ON" : "OFF",
 		vulkan: options.backend === "vulkan" ? "ON" : "OFF",
@@ -200,21 +330,25 @@ export function buildRuntimeCommands(plan: OperatorPlan, options: {
 			],
 			configure: {
 				executable: "cmake",
+				...(oneapiEnvironment === undefined ? {} : { env: oneapiEnvironment }),
 				args: [
 					"-S", options.sourceRepository,
 					"-B", buildDirectory,
 					"-G", "Ninja",
 					"-DCMAKE_BUILD_TYPE=Release",
 					"-DBUILD_SHARED_LIBS=ON",
+					...(options.cCompiler === undefined ? [] : [`-DCMAKE_C_COMPILER=${options.cCompiler}`, `-DCMAKE_CXX_COMPILER=${options.cxxCompiler}`, "-DCMAKE_C_COMPILER_LAUNCHER=", "-DCMAKE_CXX_COMPILER_LAUNCHER="]),
 					`-DGGML_SYCL=${enabled.sycl}`,
 					`-DGGML_VULKAN=${enabled.vulkan}`,
 					`-DGGML_OPENVINO=${enabled.openvino}`,
 					`-DGGML_SYCL_F16=${enabled.sycl}`,
+					...(options.backend === "sycl" ? ["-DGGML_SYCL_DEVICE_ARCH=acm-g10"] : []),
 				],
 			},
 			build: {
 				executable: "cmake",
 				args: ["--build", buildDirectory, "--config", "Release", "--parallel", String(options.jobs), "--target", "llama-server", "llama-cli", "llama-bench", "llama-tokenize", "llama-gguf"],
+				...(oneapiEnvironment === undefined ? {} : { env: oneapiEnvironment }),
 			},
 		},
 	};
@@ -340,6 +474,10 @@ export function validateRuntimeBuildEvidence(plan: OperatorPlan, evidence: {
 		`GGML_VULKAN:BOOL=${expectedFlags.vulkan}`,
 		`GGML_OPENVINO:BOOL=${expectedFlags.openvino}`,
 	];
+	if (evidence.backend === "sycl") {
+		requiredCacheLines.push("CMAKE_C_COMPILER_LAUNCHER:STRING=", "CMAKE_CXX_COMPILER_LAUNCHER:STRING=", "GGML_SYCL_DEVICE_ARCH:STRING=acm-g10");
+		if (!/^CMAKE_C_COMPILER:FILEPATH=.*\/icx$/m.test(evidence.cmakeCache) || !/^CMAKE_CXX_COMPILER:FILEPATH=.*\/icpx$/m.test(evidence.cmakeCache)) return failure("process", "SYCL CMake cache does not prove explicit icx/icpx compilers");
+	}
 	if (!requiredCacheLines.every((line) => evidence.cmakeCache.split(/\r?\n/).includes(line))) return failure("process", "CMake cache does not prove an isolated Release build with exactly one requested backend");
 	const expectedNames = ["llama-server", "llama-cli", "llama-bench", "llama-tokenize", "llama-gguf"];
 	if (evidence.binaries.length !== expectedNames.length || evidence.binaries.some((binary, index) => binary !== join(evidence.buildDirectory, "bin", expectedNames[index]!) || binary.startsWith("/usr/"))) {
@@ -348,7 +486,7 @@ export function validateRuntimeBuildEvidence(plan: OperatorPlan, evidence: {
 	let buildMetadata: unknown;
 	try { buildMetadata = JSON.parse(evidence.buildMetadata); }
 	catch { return failure("process", "build metadata is not valid JSON"); }
-	if (!isRecord(buildMetadata) || buildMetadata.source_sha !== plan.runtime.commit) return failure("process", "generated build metadata does not contain the full pinned source commit");
+	if (!isRecord(buildMetadata) || buildMetadata.source_sha !== plan.runtime.commit || (evidence.backend === "sycl" && buildMetadata.sycl_device_arch !== "acm-g10")) return failure("process", "generated build metadata does not contain the full pinned source commit and backend identity");
 	if (evidence.versionOutput.trim() === "") return failure("process", "llama-server version output is empty");
 	if (/\bnot found\b/i.test(evidence.linkedLibraries)) return failure("process", "runtime library inspection contains an unresolved dependency");
 	const requiredLibrary = evidence.backend === "sycl" ? /libsycl\.so/i : evidence.backend === "vulkan" ? /libvulkan\.so/i : /libopenvino(?:_[a-z]+)?\.so/i;
@@ -492,6 +630,28 @@ function killProcessTree(pid: number, signal: NodeJS.Signals): void {
 	}
 }
 
+const ownedProcessGroups = new Map<number, Promise<unknown>>();
+
+export function registerOwnedProcessGroup(pid: number | undefined, stopped: Promise<unknown>): void {
+	if (pid !== undefined && Number.isInteger(pid) && pid > 0) ownedProcessGroups.set(pid, stopped);
+}
+
+export function unregisterOwnedProcessGroup(pid: number | undefined): void {
+	if (pid !== undefined) ownedProcessGroups.delete(pid);
+}
+
+export async function terminateOwnedProcessGroups(): Promise<void> {
+	const entries = [...ownedProcessGroups.entries()];
+	for (const [pid] of entries) killProcessTree(pid, "SIGTERM");
+	await Promise.race([
+		Promise.allSettled(entries.map(([, stopped]) => stopped)),
+		new Promise<void>((resolveWait) => setTimeout(resolveWait, 2_000)),
+	]);
+	const remaining = entries.filter(([pid]) => ownedProcessGroups.has(pid));
+	for (const [pid] of remaining) killProcessTree(pid, "SIGKILL");
+	await Promise.allSettled(remaining.map(([, stopped]) => stopped));
+}
+
 export async function runBoundedCommand(spec: CommandSpec, limits: { readonly timeoutMs: number; readonly maximumOutputBytes: number }): Promise<OperatorResult<Readonly<{ exitCode: number; stdout: string; stderr: string }>>> {
 	if (spec.executable === "" || spec.executable.includes("\0") || spec.args.some((argument) => argument.includes("\0"))) return failure("usage", "command executable and arguments must be non-empty/NUL-free");
 	if (!Number.isInteger(limits.timeoutMs) || limits.timeoutMs < 1 || !Number.isInteger(limits.maximumOutputBytes) || limits.maximumOutputBytes < 1) return failure("usage", "command limits must be positive integers");
@@ -510,6 +670,8 @@ export async function runBoundedCommand(spec: CommandSpec, limits: { readonly ti
 			detached: process.platform !== "win32",
 			shell: false,
 		});
+		const stopped = new Promise<void>((resolveStopped) => child.once("close", () => resolveStopped()));
+		registerOwnedProcessGroup(child.pid, stopped);
 		const finish = (result: OperatorResult<Readonly<{ exitCode: number; stdout: string; stderr: string }>>): void => {
 			if (settled) return;
 			settled = true;
@@ -529,8 +691,9 @@ export async function runBoundedCommand(spec: CommandSpec, limits: { readonly ti
 		};
 		child.stdout?.on("data", (chunk: Buffer) => append(stdout, Buffer.from(chunk), "stdout"));
 		child.stderr?.on("data", (chunk: Buffer) => append(stderr, Buffer.from(chunk), "stderr"));
-		child.on("error", (error) => finish(failure("process", `could not start ${spec.executable}: ${error.message}`)));
+		child.on("error", (error) => { unregisterOwnedProcessGroup(child.pid); finish(failure("process", `could not start ${spec.executable}: ${error.message}`)); });
 		child.on("close", (code, signal) => {
+			unregisterOwnedProcessGroup(child.pid);
 			if (timedOut) return finish(failure("timeout", `command exceeded ${limits.timeoutMs}ms`, { executable: spec.executable }));
 			if (outputExceeded) return finish(failure("output-limit", `command output exceeded ${limits.maximumOutputBytes} bytes`, { executable: spec.executable }));
 			const exitCode = code ?? (signal === null ? 1 : 128);
