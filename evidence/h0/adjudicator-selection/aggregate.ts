@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { lstat } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { HARD_GATE_FAILURE_KINDS, evaluateHardGates, type HardGateEvaluation, type HardGateFailureKind } from "./gates.js";
 import {
@@ -25,8 +26,11 @@ import {
 } from "./selection.js";
 import { holmAdjust, pairedExactMcNemar, summarizePercentiles, type McNemarResult, type PercentileSummary } from "./statistics.js";
 import { CAMPAIGN_ARMS, type CampaignArm, type CampaignCallRecord, type Result } from "./types.js";
+import { loadOperatorPlan } from "./operator.js";
 
 const SELECTION_ALPHA = 0.05;
+const CHECKED_IN_CAMPAIGN_PLAN_PATH = fileURLToPath(new URL("./campaign-plan.json", import.meta.url));
+const CHECKED_IN_CAMPAIGN_PLAN_SHA256 = "483df37d669cd53074fce1d9cd0ddda4af16a6bc280f3466d56547de21623df7";
 
 interface CorpusResolution {
 	readonly triple_key: string;
@@ -125,6 +129,9 @@ export interface CampaignAggregate {
 	readonly formatVersion: 1;
 	readonly campaign: Readonly<{
 		campaignId: string;
+		artifactStamp: string;
+		execution: Readonly<{ date: string; timezone: string }>;
+		campaignPlan?: Readonly<{ path: string; sha256: string }>;
 		incumbentPairId: string;
 		corpusSha256: string;
 		decisionSchemaSha256: string;
@@ -276,6 +283,23 @@ async function loadStage(root: string, expectedStage: "compatibility" | "quality
 	const manifest = await loadCampaignManifest(manifestPath, true, true);
 	if (!manifest.ok) return manifest;
 	if (manifest.value.stage !== expectedStage) return failure(`${expectedStage}/manifest.json declares stage ${manifest.value.stage}`);
+	if (manifest.value.pairs.length === 0) {
+		const descriptor = manifest.value.campaignPlan!;
+		const declaredPath = resolveManifestInput(manifestPath, descriptor.path);
+		if (declaredPath !== CHECKED_IN_CAMPAIGN_PLAN_PATH || descriptor.sha256 !== CHECKED_IN_CAMPAIGN_PLAN_SHA256) return failure("all-skipped aggregation must bind the exact checked-in campaign plan path and SHA-256");
+		const planBytes = await readBoundedCampaignFile(declaredPath, 1_048_576, "checked-in campaign plan");
+		if (!planBytes.ok) return planBytes;
+		if (createHash("sha256").update(planBytes.value).digest("hex") !== descriptor.sha256) return failure("checked-in campaign plan SHA-256 does not match the all-skipped manifest");
+		const plan = await loadOperatorPlan(declaredPath);
+		if (!plan.ok) return failure(plan.error.message);
+		const skips = manifest.value.skippedPairs ?? [];
+		if (skips.length !== plan.value.matrix.length) return failure("all-skipped aggregation must materialize the exact ordered twelve-cell campaign matrix");
+		for (const [index, row] of plan.value.matrix.entries()) {
+			const skip = skips[index];
+			const candidate = plan.value.candidates.find((entry) => entry.candidateId === row.candidateId);
+			if (skip === undefined || candidate === undefined || skip.pairId !== row.pairId || skip.modelName !== candidate.modelName || skip.backend !== row.backend) return failure(`all-skipped campaign matrix row ${index + 1} does not match the checked-in plan`);
+		}
+	}
 	const resolutions = await loadResolutions(manifestPath, manifest.value, manifest.value.pairs.length > 0);
 	if (!resolutions.ok) return resolutions;
 	const decisionSchema = await validateDecisionSchemaInput(manifestPath, manifest.value);
@@ -326,7 +350,7 @@ async function loadStage(root: string, expectedStage: "compatibility" | "quality
 function validateCrossStage(compatibility: LoadedStage, quality: LoadedStage): Result<void> {
 	const left = compatibility.manifest;
 	const right = quality.manifest;
-	if (left.campaignId !== right.campaignId || left.incumbentPairId !== right.incumbentPairId || left.corpus.sha256 !== right.corpus.sha256 ||
+	if (left.campaignId !== right.campaignId || left.artifactStamp !== right.artifactStamp || !equalJson(left.execution, right.execution) || !equalJson(left.campaignPlan, right.campaignPlan) || left.incumbentPairId !== right.incumbentPairId || left.corpus.sha256 !== right.corpus.sha256 ||
 		left.decisionSchema.sha256 !== right.decisionSchema.sha256 || left.seed !== right.seed || left.postWarmupRequestLimitMs !== right.postWarmupRequestLimitMs) {
 		return failure("compatibility and quality manifests have mixed campaign conditions");
 	}
@@ -514,6 +538,9 @@ export async function aggregateCampaign(options: AggregateCampaignOptions): Prom
 			formatVersion: 1 as const,
 			campaign: {
 				campaignId: compatibility.value.manifest.campaignId,
+				artifactStamp: compatibility.value.manifest.artifactStamp,
+				execution: compatibility.value.manifest.execution,
+				campaignPlan: compatibility.value.manifest.campaignPlan,
 				incumbentPairId: incumbentId,
 				corpusSha256: compatibility.value.manifest.corpus.sha256,
 				decisionSchemaSha256: compatibility.value.manifest.decisionSchema.sha256,
@@ -615,6 +642,9 @@ export async function aggregateCampaign(options: AggregateCampaignOptions): Prom
 		formatVersion: 1 as const,
 		campaign: {
 			campaignId: compatibility.value.manifest.campaignId,
+			artifactStamp: compatibility.value.manifest.artifactStamp,
+			execution: compatibility.value.manifest.execution,
+			...(compatibility.value.manifest.campaignPlan === undefined ? {} : { campaignPlan: compatibility.value.manifest.campaignPlan }),
 			incumbentPairId: incumbentId,
 			corpusSha256: compatibility.value.manifest.corpus.sha256,
 			decisionSchemaSha256: compatibility.value.manifest.decisionSchema.sha256,
@@ -717,6 +747,9 @@ export function renderCampaignReport(aggregate: CampaignAggregate): string {
 		: `TurboQuant is outside this primary aggregate; only the selected winner ${aggregate.selection.winnerPairId} may proceed through full q8_0/turbo4 quality and then q8_0/turbo3.`;
 	return [
 		`# H0 adjudicator-selection campaign: ${aggregate.campaign.campaignId}`,
+		"",
+		`Artifact stamp: ${aggregate.campaign.artifactStamp} (campaign/destination label only; not execution time).`,
+		`Execution boundary: ${aggregate.campaign.execution.date} (${aggregate.campaign.execution.timezone}).`,
 		"",
 		selectionOutcome,
 		`Stable aggregate SHA-256: \`${aggregate.stableHashSha256}\`.`,

@@ -214,7 +214,7 @@ async function commandBuildRuntime(parsed: ParsedArguments, io: CliIo): Promise<
 		if (!buildStillSafe.ok) return buildStillSafe;
 		diag(io, "INFO", `${event}-start`, { backend: backend.value, buildDirectory: commands.value.buildDirectory });
 		const result = await runBoundedCommand(command, { timeoutMs: BUILD_TIMEOUT_MS, maximumOutputBytes: MAX_COMMAND_OUTPUT_BYTES });
-		if (!result.ok) return result;
+		if (!result.ok) return { ok: false, error: { ...result.error, details: { phase: event, backend: backend.value, buildDirectory: commands.value.buildDirectory, ...result.error.details } } };
 		diag(io, "INFO", `${event}-complete`, { backend: backend.value });
 	}
 	const cachePath = join(commands.value.buildDirectory, "CMakeCache.txt");
@@ -314,9 +314,16 @@ async function commandVerifyRuntime(parsed: ParsedArguments): Promise<OperatorRe
 		buildConfiguration: {
 			buildType: "Release",
 			enabledBackends: { sycl: backend.value === "sycl", vulkan: backend.value === "vulkan", openvino: backend.value === "openvino" },
-			cCompiler: /^CMAKE_C_COMPILER:FILEPATH=(.+)$/m.exec(cache.value.toString("utf8"))?.[1] ?? null,
-			cxxCompiler: /^CMAKE_CXX_COMPILER:FILEPATH=(.+)$/m.exec(cache.value.toString("utf8"))?.[1] ?? null,
+			cCompiler: /^CMAKE_C_COMPILER:[^=]+=(.+)$/m.exec(cache.value.toString("utf8"))?.[1] ?? null,
+			cxxCompiler: /^CMAKE_CXX_COMPILER:[^=]+=(.+)$/m.exec(cache.value.toString("utf8"))?.[1] ?? null,
 			syclDeviceArch: /^GGML_SYCL_DEVICE_ARCH:STRING=(.*)$/m.exec(cache.value.toString("utf8"))?.[1] ?? "",
+			oneapiRoot: /^ONEAPI_ROOT:[^=]+=(.*)$/m.exec(cache.value.toString("utf8"))?.[1] ?? null,
+			compilerRoot: /^CMPLR_ROOT:[^=]+=(.*)$/m.exec(cache.value.toString("utf8"))?.[1] ?? null,
+			mklRoot: /^MKLROOT:[^=]+=(.*)$/m.exec(cache.value.toString("utf8"))?.[1] ?? null,
+			tbbRoot: /^TBBROOT:[^=]+=(.*)$/m.exec(cache.value.toString("utf8"))?.[1] ?? null,
+			mklDir: /^MKL_DIR:[^=]+=(.*)$/m.exec(cache.value.toString("utf8"))?.[1] ?? null,
+			tbbDir: /^TBB_DIR:[^=]+=(.*)$/m.exec(cache.value.toString("utf8"))?.[1] ?? null,
+			mklInclude: /(?:^| )-I([^\s]*\/mkl\/latest\/include)(?: |$)/m.exec(/^CMAKE_CXX_FLAGS:STRING=(.*)$/m.exec(cache.value.toString("utf8"))?.[1] ?? "")?.[1] ?? null,
 		},
 		buildMetadata: JSON.parse(buildMetadata.value.toString("utf8")) as unknown,
 		binaries: hashedBinaries,
@@ -415,7 +422,20 @@ export async function validateBoundExecutionIdentity(plan: OperatorPlan, pair: C
 	const currentSourceIdentity = await sourceCheckoutEvidence(plan, safeSourceRepository.value);
 	if (!currentSourceIdentity.ok || canonicalJson(currentSourceIdentity.value) !== canonicalJson(runtime.value.runtime)) return usage("current source checkout no longer proves the exact clean pinned repository commit");
 	const expectedEnabled = { sycl: buildBackend === "sycl", vulkan: buildBackend === "vulkan", openvino: buildBackend === "openvino" };
-	if (canonicalJson(runtime.value.buildConfiguration.enabledBackends) !== canonicalJson(expectedEnabled) || (buildBackend === "sycl" && (typeof runtime.value.buildConfiguration.cCompiler !== "string" || !runtime.value.buildConfiguration.cCompiler.endsWith("/icx") || typeof runtime.value.buildConfiguration.cxxCompiler !== "string" || !runtime.value.buildConfiguration.cxxCompiler.endsWith("/icpx") || runtime.value.buildConfiguration.syclDeviceArch !== "acm-g10"))) return usage("runtime evidence build configuration does not match the exact isolated backend/toolchain");
+	const buildConfiguration = runtime.value.buildConfiguration as Record<string, unknown>;
+	const expectedSyclConfiguration = {
+		cCompiler: "/opt/intel/oneapi/compiler/latest/bin/icx",
+		cxxCompiler: "/opt/intel/oneapi/compiler/latest/bin/icpx",
+		syclDeviceArch: "acm-g10",
+		oneapiRoot: "/opt/intel/oneapi",
+		compilerRoot: "/opt/intel/oneapi/compiler/latest",
+		mklRoot: "/opt/intel/oneapi/mkl/latest",
+		tbbRoot: "/opt/intel/oneapi/tbb/latest",
+		mklDir: "/opt/intel/oneapi/mkl/latest/lib/cmake/mkl",
+		tbbDir: "/opt/intel/oneapi/tbb/latest/lib/cmake/tbb",
+		mklInclude: "/opt/intel/oneapi/mkl/latest/include",
+	};
+	if (canonicalJson(buildConfiguration.enabledBackends) !== canonicalJson(expectedEnabled) || (buildBackend === "sycl" && Object.entries(expectedSyclConfiguration).some(([key, value]) => buildConfiguration[key] !== value))) return usage("runtime evidence build configuration does not match the exact isolated backend/toolchain and oneAPI dependency roots");
 	const combinedLibraries = runtime.value.linkedLibraries.join("\n");
 	const requiredLibrary = buildBackend === "sycl" ? /libsycl\.so/i : buildBackend === "vulkan" ? /libvulkan\.so/i : /libopenvino(?:_[a-z]+)?\.so/i;
 	const forbiddenLibraries = buildBackend === "sycl" ? [/libvulkan\.so/i, /libopenvino(?:_[a-z]+)?\.so/i] : buildBackend === "vulkan" ? [/libsycl\.so/i, /libopenvino(?:_[a-z]+)?\.so/i] : [/libsycl\.so/i, /libvulkan\.so/i];
@@ -586,6 +606,9 @@ export async function canonicalStageCompletion(campaignPlan: CampaignPlan): Prom
 		kind: "full-quality-completion",
 		campaign: {
 			campaignId: campaignPlan.manifest.campaignId,
+			artifactStamp: campaignPlan.manifest.artifactStamp,
+			execution: campaignPlan.manifest.execution,
+			...(campaignPlan.manifest.campaignPlan === undefined ? {} : { campaignPlan: campaignPlan.manifest.campaignPlan }),
 			corpusSha256: campaignPlan.manifest.corpus.sha256,
 			decisionSchemaSha256: campaignPlan.manifest.decisionSchema.sha256,
 			seed: campaignPlan.manifest.seed,
@@ -634,8 +657,7 @@ async function commandVerifyModel(parsed: ParsedArguments): Promise<OperatorResu
 	if (expectedFileType === undefined || metadata.value.fileType !== expectedFileType) return usage(`GGUF general.file_type ${metadata.value.fileType} does not match candidate ${candidate.value}`);
 	const candidateIdentity = plan.value.candidates.find((entry) => entry.candidateId === candidate.value);
 	if (candidateIdentity === undefined) return usage(`unknown candidate id: ${candidate.value}`);
-	const metadataOutput = `general.name = ${metadata.value.generalName}\ngeneral.architecture = ${metadata.value.architecture}\ngeneral.file_type = ${candidateIdentity.ggufQuant}\n`;
-	const checked = validateModelEvidence(plan.value, { candidateId: candidate.value, expectedSha256: expectedSha.value, actualSha256: actualSha.value, metadataOutput });
+	const checked = validateModelEvidence(plan.value, { candidateId: candidate.value, expectedSha256: expectedSha.value, actualSha256: actualSha.value, metadata: metadata.value });
 	if (!checked.ok) return checked;
 	const checkerSha = await sha256File(ggufBinary, "GGUF checker", MAX_RUNTIME_BINARY_BYTES);
 	if (!checkerSha.ok) return checkerSha;
@@ -678,10 +700,12 @@ async function commandInspectModel(parsed: ParsedArguments): Promise<OperatorRes
 	catch (error) { return usage(`could not stat model after inspection: ${(error as Error).message}`); }
 	if (!modelStat.isFile() || modelStat.size < 1 || modelStat.size > MAX_MODEL_BYTES) return usage(`model must remain a regular file from 1 to ${MAX_MODEL_BYTES} bytes`);
 	const expectedFileType = MODEL_FILE_TYPES[candidate.value];
-	const metadataOutput = `general.name = ${metadata.value.generalName}\ngeneral.architecture = ${metadata.value.architecture}\ngeneral.file_type = ${expectedFileType === metadata.value.fileType ? candidateIdentity.ggufQuant : `UNKNOWN_FILE_TYPE_${metadata.value.fileType}`}\n`;
-	const checked = expectedFileType === metadata.value.fileType
-		? validateModelEvidence(plan.value, { candidateId: candidate.value, expectedSha256: actualSha.value, actualSha256: actualSha.value, metadataOutput })
-		: usage(`GGUF general.file_type ${metadata.value.fileType} does not match candidate ${candidate.value}`);
+	const isIndeterminateQ3Xl = candidate.value === "incumbent-qwen3-coder-30b-a3b" && metadata.value.fileType === 12;
+	const checked = isIndeterminateQ3Xl
+		? usage("GGUF header proves the Q3_K family (numeric general.file_type 12 = Q3_K_M in the pinned fork), not the exact planned Q3_K_XL candidate quant; controlled external provenance is required")
+		: expectedFileType === metadata.value.fileType
+			? validateModelEvidence(plan.value, { candidateId: candidate.value, expectedSha256: actualSha.value, actualSha256: actualSha.value, metadata: metadata.value })
+			: usage(`GGUF numeric general.file_type ${metadata.value.fileType} does not match candidate ${candidate.value}`);
 	const recordBody = {
 		formatVersion: 1,
 		kind: "model-inspection",
@@ -690,7 +714,11 @@ async function commandInspectModel(parsed: ParsedArguments): Promise<OperatorRes
 		sizeBytes: modelStat.size,
 		sha256: actualSha.value,
 		ggufMetadata: metadata.value,
-		expected: { modelName: candidateIdentity.modelName, ggufQuant: candidateIdentity.ggufQuant, fileType: expectedFileType },
+		expected: {
+			modelName: candidateIdentity.modelName,
+			ggufQuant: candidateIdentity.ggufQuant,
+			...(candidate.value === "incumbent-qwen3-coder-30b-a3b" ? { fileTypeFamily: "Q3_K", exactQuantFromHeader: false } : { fileType: expectedFileType }),
+		},
 		candidateIdentityMatches: checked.ok,
 		identityMismatchReason: checked.ok ? null : checked.error.message,
 		verificationLevel: "bounded-header-without-pinned-runtime-checker",
@@ -1044,6 +1072,9 @@ async function commandPreflight(parsed: ParsedArguments, io: CliIo): Promise<Ope
 			endpoint: campaignPlan.value.pair.endpoint,
 			manifestIdentity: {
 				campaignId: campaignPlan.value.manifest.campaignId,
+				artifactStamp: campaignPlan.value.manifest.artifactStamp,
+				execution: campaignPlan.value.manifest.execution,
+				...(campaignPlan.value.manifest.campaignPlan === undefined ? {} : { campaignPlan: campaignPlan.value.manifest.campaignPlan }),
 				stage: campaignPlan.value.manifest.stage,
 				corpusSha256: campaignPlan.value.manifest.corpus.sha256,
 				decisionSchemaSha256: campaignPlan.value.manifest.decisionSchema.sha256,
@@ -1108,6 +1139,9 @@ async function canonicalCompatibilityGate(campaignPlan: CampaignPlan): Promise<O
 		formatVersion: 1,
 		kind: "compatibility-gate",
 		campaignId: campaignPlan.manifest.campaignId,
+		artifactStamp: campaignPlan.manifest.artifactStamp,
+		execution: campaignPlan.manifest.execution,
+		...(campaignPlan.manifest.campaignPlan === undefined ? {} : { campaignPlan: campaignPlan.manifest.campaignPlan }),
 		pairId: campaignPlan.pair.pairId,
 		pairIdentityDigest: pairIdentityDigest(campaignPlan.pair),
 		pairWorkloadIdentityDigest: pairWorkloadIdentityDigest(campaignPlan.pair),
@@ -1378,6 +1412,24 @@ export async function main(args: readonly string[], io: CliIo = systemIo): Promi
 		const aborted = cancelled();
 		if (aborted !== null) result = aborted;
 		if (!result.ok) {
+			if (parsed.value.command === "build-runtime") {
+				const attemptPath = parsed.value.values.get("--attempt-evidence");
+				if (attemptPath !== undefined && isAbsolute(attemptPath)) {
+					try {
+						await atomicWriteJson(attemptPath, {
+							formatVersion: 1,
+							kind: "runtime-build-attempt",
+							backend: parsed.value.values.get("--backend") ?? null,
+							sourceRepository: parsed.value.values.get("--source") ?? null,
+							buildRoot: parsed.value.values.get("--build-root") ?? null,
+							jobs: parsed.value.values.get("--jobs") ?? null,
+							failure: result.error,
+						});
+					} catch (error) {
+						diag(io, "ERROR", "attempt-evidence-write-failed", { message: (error as Error).message });
+					}
+				}
+			}
 			diag(io, "ERROR", "operator-failed", { kind: result.error.kind, message: result.error.message, details: result.error.details });
 			return result.error.kind === "usage" ? 2 : 1;
 		}

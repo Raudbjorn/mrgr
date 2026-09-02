@@ -54,8 +54,10 @@ git -C "$SOURCE" status --porcelain=v1 --untracked-files=all
 
 Do not make the operator repair or switch the checkout. Prepare a clean checkout
 at the pin separately. The production SYCL build is AOT for `acm-g10` and must
-name executable oneAPI `icx`/`icpx` paths. The operator passes `ONEAPI_ROOT`
-directly to CMake; it does not source a shell script or rely on ambient GCC.
+name executable oneAPI `icx`/`icpx` paths. The operator binds `ONEAPI_ROOT`,
+`CMPLR_ROOT`, `MKLROOT`, `TBBROOT`, `MKL_DIR`, `TBB_DIR`, and the MKL include
+path into `CMakeCache.txt`; it does not source a shell script or rely on ambient
+GCC.
 
 ```bash
 test -x "$ICX"
@@ -68,7 +70,8 @@ test -x "$ICPX"
   --icx "$ICX" \
   --icpx "$ICPX" \
   --oneapi-root "$ONEAPI_ROOT" \
-  --jobs 12
+  --jobs 12 \
+  --attempt-evidence "$CAMPAIGN_ROOT/attempts/runtime-build-sycl.json"
 ```
 
 Build the non-SYCL backends separately:
@@ -80,7 +83,8 @@ for BACKEND in vulkan openvino; do
     --source "$SOURCE" \
     --build-root "$BUILD_ROOT" \
     --backend "$BACKEND" \
-    --jobs 12
+    --jobs 12 \
+    --attempt-evidence "$CAMPAIGN_ROOT/attempts/runtime-build-$BACKEND.json"
 done
 ```
 
@@ -336,7 +340,12 @@ pointing at that pair's record. A failed or absent record is rejected.
 Run the Task 3 aggregate only after full primary quality. If every one of the
 twelve matrix cells is an identical explicit skip in both stage manifests, the
 stable aggregator also accepts empty `pairs` arrays solely to emit a no-winner,
-zero-measurement report; the runner still rejects that manifest for execution.
+zero-measurement report. That aggregation-only exception is bound to the exact
+checked-in `campaign-plan.json` path, SHA-256, and ordered twelve-cell matrix;
+deletions, substitutions, and subsets fail. The runner still rejects that
+manifest for execution. Each manifest also records `artifactStamp: 2026-09-01`
+as the campaign/destination label and the stable execution boundary
+`2026-09-02` in `Atlantic/Reykjavik`; the artifact stamp is not execution time.
 This all-skipped report cannot authorize TurboQuant.
 
 TurboQuant manifests
@@ -389,7 +398,11 @@ operator-warmed q8_0/turbo4 records and binds their record-set SHA, campaign
 identity, pair workload, cache, and stable hash. A stale, fabricated, or
 cross-campaign completion cannot authorize turbo3.
 
-Every error is a structured diagnostic on stderr. Protected roots such as
+Every error is a structured diagnostic on stderr. Bounded stdout/stderr is
+retained for nonzero exits and timeouts after values from secret-like
+environment keys (including warmup capabilities, API keys, passwords, secrets,
+and tokens) are redacted; `--attempt-evidence` persists that typed build
+failure without serializing the warmup capability. Protected roots such as
 `/usr`, `/etc`, `/var`, `/proc`, and `/sys` are rejected for source, build,
 campaign, evidence, and output paths. Never use `/usr/bin/llama-server`,
 `sudo`, systemd, or install/mutate files below `/usr`. Preserve failed and

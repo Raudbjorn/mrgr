@@ -175,8 +175,12 @@ describe("adjudicator operator workflow", () => {
 			if (backend === "sycl") {
 				expect(result.value.configure.args).toContain("-DGGML_SYCL_DEVICE_ARCH=acm-g10");
 				expect(result.value.configure.args).toContain("-DMKL_DIR=/opt/intel/oneapi/mkl/latest/lib/cmake/mkl");
-				expect(result.value.configure.args).toContain("-DTBB_DIR=/opt/intel/oneapi/tbb/latest/lib/cmake/tbb");
+				 expect(result.value.configure.args).toContain("-DTBB_DIR=/opt/intel/oneapi/tbb/latest/lib/cmake/tbb");
 				expect(result.value.configure.args).toContain("-DCMAKE_CXX_FLAGS=-I/opt/intel/oneapi/mkl/latest/include");
+				expect(result.value.configure.args).toContain("-DONEAPI_ROOT=/opt/intel/oneapi");
+				expect(result.value.configure.args).toContain("-DCMPLR_ROOT=/opt/intel/oneapi/compiler/latest");
+				expect(result.value.configure.args).toContain("-DMKLROOT=/opt/intel/oneapi/mkl/latest");
+				expect(result.value.configure.args).toContain("-DTBBROOT=/opt/intel/oneapi/tbb/latest");
 			}
 			expect(result.value.configure.env).toEqual(expect.objectContaining({ ONEAPI_ROOT: "/opt/intel/oneapi", CMPLR_ROOT: "/opt/intel/oneapi/compiler/latest", MKLROOT: "/opt/intel/oneapi/mkl/latest", TBBROOT: "/opt/intel/oneapi/tbb/latest", CC: "/opt/intel/oneapi/compiler/latest/bin/icx", CXX: "/opt/intel/oneapi/compiler/latest/bin/icpx" }));
 			expect(result.value.build.env).toEqual(result.value.configure.env);
@@ -336,7 +340,7 @@ describe("adjudicator operator workflow", () => {
 		const syclBuild = {
 			backend: "sycl" as const,
 			buildDirectory: "/tmp/build root/sycl-release-ca41ef399ad7",
-			cmakeCache: "CMAKE_BUILD_TYPE:STRING=Release\nCMAKE_C_COMPILER:FILEPATH=/opt/intel/oneapi/compiler/latest/bin/icx\nCMAKE_CXX_COMPILER:FILEPATH=/opt/intel/oneapi/compiler/latest/bin/icpx\nCMAKE_C_COMPILER_LAUNCHER:STRING=\nCMAKE_CXX_COMPILER_LAUNCHER:STRING=\nCMAKE_CXX_FLAGS:STRING=-I/opt/intel/oneapi/mkl/latest/include\nGGML_SYCL_DEVICE_ARCH:STRING=acm-g10\nGGML_SYCL:BOOL=ON\nGGML_VULKAN:BOOL=OFF\nGGML_OPENVINO:BOOL=OFF\n",
+			cmakeCache: "CMAKE_BUILD_TYPE:STRING=Release\nCMAKE_C_COMPILER:FILEPATH=/opt/intel/oneapi/compiler/latest/bin/icx\nCMAKE_CXX_COMPILER:FILEPATH=/opt/intel/oneapi/compiler/latest/bin/icpx\nCMAKE_C_COMPILER_LAUNCHER:STRING=\nCMAKE_CXX_COMPILER_LAUNCHER:STRING=\nCMAKE_CXX_FLAGS:STRING=-I/opt/intel/oneapi/mkl/latest/include\nONEAPI_ROOT:UNINITIALIZED=/opt/intel/oneapi\nCMPLR_ROOT:UNINITIALIZED=/opt/intel/oneapi/compiler/latest\nMKLROOT:UNINITIALIZED=/opt/intel/oneapi/mkl/latest\nTBBROOT:UNINITIALIZED=/opt/intel/oneapi/tbb/latest\nMKL_DIR:UNINITIALIZED=/opt/intel/oneapi/mkl/latest/lib/cmake/mkl\nTBB_DIR:UNINITIALIZED=/opt/intel/oneapi/tbb/latest/lib/cmake/tbb\nGGML_SYCL_DEVICE_ARCH:STRING=acm-g10\nGGML_SYCL:BOOL=ON\nGGML_VULKAN:BOOL=OFF\nGGML_OPENVINO:BOOL=OFF\n",
 			buildMetadata: JSON.stringify({ source_sha: PINNED_COMMIT, build_mode: "default", sycl_device_arch: "acm-g10" }),
 			binaries: ["llama-server", "llama-cli", "llama-bench", "llama-tokenize", "llama-gguf"].map((name) => `/tmp/build root/sycl-release-ca41ef399ad7/bin/${name}`),
 			versionOutput: "llama-server build 1 (ca41ef39)",
@@ -345,6 +349,9 @@ describe("adjudicator operator workflow", () => {
 		expect(validateRuntimeBuildEvidence(loaded.value, syclBuild)).toMatchObject({ ok: true });
 		expect(validateRuntimeBuildEvidence(loaded.value, { ...syclBuild, buildMetadata: JSON.stringify({ source_sha: "0".repeat(40) }) })).toMatchObject({ ok: false });
 		expect(validateRuntimeBuildEvidence(loaded.value, { ...syclBuild, cmakeCache: syclBuild.cmakeCache.replace("GGML_VULKAN:BOOL=OFF", "GGML_VULKAN:BOOL=ON") })).toMatchObject({ ok: false });
+		for (const root of ["ONEAPI_ROOT", "CMPLR_ROOT", "MKLROOT", "TBBROOT", "MKL_DIR", "TBB_DIR"] as const) {
+			expect(validateRuntimeBuildEvidence(loaded.value, { ...syclBuild, cmakeCache: syclBuild.cmakeCache.replace(new RegExp(`^${root}:[^=]+=.*$`, "m"), `${root}:UNINITIALIZED=/tmp/substituted`) }), root).toMatchObject({ ok: false });
+		}
 		expect(validateRuntimeBuildEvidence(loaded.value, { ...syclBuild, linkedLibraries: "libvulkan.so => /usr/lib/libvulkan.so\n" })).toMatchObject({ ok: false });
 		expect(validateRuntimeBuildEvidence(loaded.value, { ...syclBuild, binaries: ["/usr/bin/llama-server", ...syclBuild.binaries.slice(1)] })).toMatchObject({ ok: false });
 	});
@@ -356,12 +363,12 @@ describe("adjudicator operator workflow", () => {
 			candidateId: "gemma-4-12b",
 			expectedSha256: "a".repeat(64),
 			actualSha256: "a".repeat(64),
-			metadataOutput: "general.name = bartowski/gemma-4-12B-it\ngeneral.architecture = gemma4\ngeneral.file_type = Q4_K_M\n",
+			metadata: { version: 3, generalName: "bartowski/gemma-4-12B-it", architecture: "gemma4", fileType: 15 },
 		};
 		expect(validateModelEvidence(loaded.value, evidence)).toMatchObject({ ok: true });
 		expect(validateModelEvidence(loaded.value, { ...evidence, actualSha256: "b".repeat(64) })).toMatchObject({ ok: false });
-		expect(validateModelEvidence(loaded.value, { ...evidence, metadataOutput: evidence.metadataOutput.replace("Q4_K_M", "Q5_K_M") })).toMatchObject({ ok: false });
-		expect(validateModelEvidence(loaded.value, { ...evidence, metadataOutput: "general.file_type = Q4_K_M\n" })).toMatchObject({ ok: false });
+		expect(validateModelEvidence(loaded.value, { ...evidence, metadata: { ...evidence.metadata, fileType: 16 } })).toMatchObject({ ok: false });
+		expect(validateModelEvidence(loaded.value, { ...evidence, metadata: { ...evidence.metadata, generalName: "" } })).toMatchObject({ ok: false });
 	});
 
 	it("rehashes and binds the exact backend, five binaries, build flags, GGUF, and manifest metadata", async () => {
@@ -402,7 +409,7 @@ describe("adjudicator operator workflow", () => {
 			await chmod(path, 0o700);
 			binaryRecords[name] = { path, sha256: digest(await readFile(path)) };
 		}
-		const cmakeCache = "CMAKE_BUILD_TYPE:STRING=Release\nCMAKE_C_COMPILER:FILEPATH=/opt/intel/oneapi/compiler/latest/bin/icx\nCMAKE_CXX_COMPILER:FILEPATH=/opt/intel/oneapi/compiler/latest/bin/icpx\nCMAKE_C_COMPILER_LAUNCHER:STRING=\nCMAKE_CXX_COMPILER_LAUNCHER:STRING=\nCMAKE_CXX_FLAGS:STRING=-I/opt/intel/oneapi/mkl/latest/include\nGGML_SYCL_DEVICE_ARCH:STRING=acm-g10\nGGML_SYCL:BOOL=ON\nGGML_VULKAN:BOOL=OFF\nGGML_OPENVINO:BOOL=OFF\n";
+		const cmakeCache = "CMAKE_BUILD_TYPE:STRING=Release\nCMAKE_C_COMPILER:FILEPATH=/opt/intel/oneapi/compiler/latest/bin/icx\nCMAKE_CXX_COMPILER:FILEPATH=/opt/intel/oneapi/compiler/latest/bin/icpx\nCMAKE_C_COMPILER_LAUNCHER:STRING=\nCMAKE_CXX_COMPILER_LAUNCHER:STRING=\nCMAKE_CXX_FLAGS:STRING=-I/opt/intel/oneapi/mkl/latest/include\nONEAPI_ROOT:UNINITIALIZED=/opt/intel/oneapi\nCMPLR_ROOT:UNINITIALIZED=/opt/intel/oneapi/compiler/latest\nMKLROOT:UNINITIALIZED=/opt/intel/oneapi/mkl/latest\nTBBROOT:UNINITIALIZED=/opt/intel/oneapi/tbb/latest\nMKL_DIR:UNINITIALIZED=/opt/intel/oneapi/mkl/latest/lib/cmake/mkl\nTBB_DIR:UNINITIALIZED=/opt/intel/oneapi/tbb/latest/lib/cmake/tbb\nGGML_SYCL_DEVICE_ARCH:STRING=acm-g10\nGGML_SYCL:BOOL=ON\nGGML_VULKAN:BOOL=OFF\nGGML_OPENVINO:BOOL=OFF\n";
 		const cmakeCachePath = join(buildDirectory, "CMakeCache.txt");
 		const buildMetadataPath = join(buildDirectory, "build-metadata.json");
 		const buildMetadata = { source_sha: PINNED_COMMIT, build_mode: "default", sycl_device_arch: "acm-g10" };
@@ -425,7 +432,12 @@ describe("adjudicator operator workflow", () => {
 			cmakeCachePath,
 			buildMetadataPath,
 			cmakeCacheSha256: digest(cmakeCache),
-			buildConfiguration: { buildType: "Release", enabledBackends: { sycl: true, vulkan: false, openvino: false }, cCompiler: "/opt/intel/oneapi/compiler/latest/bin/icx", cxxCompiler: "/opt/intel/oneapi/compiler/latest/bin/icpx", syclDeviceArch: "acm-g10" },
+			buildConfiguration: {
+				buildType: "Release", enabledBackends: { sycl: true, vulkan: false, openvino: false },
+				cCompiler: "/opt/intel/oneapi/compiler/latest/bin/icx", cxxCompiler: "/opt/intel/oneapi/compiler/latest/bin/icpx", syclDeviceArch: "acm-g10",
+				oneapiRoot: "/opt/intel/oneapi", compilerRoot: "/opt/intel/oneapi/compiler/latest", mklRoot: "/opt/intel/oneapi/mkl/latest", tbbRoot: "/opt/intel/oneapi/tbb/latest",
+				mklDir: "/opt/intel/oneapi/mkl/latest/lib/cmake/mkl", tbbDir: "/opt/intel/oneapi/tbb/latest/lib/cmake/tbb", mklInclude: "/opt/intel/oneapi/mkl/latest/include",
+			},
 			buildMetadata,
 			binaries: binaryRecords,
 			serverVersion: "llama fixture ca41ef39\n",
@@ -480,6 +492,10 @@ describe("adjudicator operator workflow", () => {
 		expect(await validateBoundExecutionIdentity(loaded.value, pair, { ...options, serverBinary: pair.serverConfiguration.cliBinary })).toMatchObject({ ok: false });
 		expect(await validateBoundExecutionIdentity(loaded.value, { ...pair, serverConfiguration: { ...pair.serverConfiguration, binarySha256: "0".repeat(64) } }, options)).toMatchObject({ ok: false });
 		expect(await validateBoundExecutionIdentity(loaded.value, { ...pair, model: { ...pair.model, ggufMetadata: { ...pair.model.ggufMetadata, architecture: "wrong" } } }, options)).toMatchObject({ ok: false });
+		const substitutedRootBody = { ...runtimeBody, buildConfiguration: { ...runtimeBody.buildConfiguration, mklDir: "/tmp/substituted" } };
+		const substitutedRootRecord = { ...substitutedRootBody, identityDigest: digest(canonicalJson(substitutedRootBody)) };
+		await writeFile(runtimeEvidencePath, `${JSON.stringify(substitutedRootRecord)}\n`);
+		expect(await validateBoundExecutionIdentity(loaded.value, { ...pair, runtime: { ...pair.runtime, build: substitutedRootRecord.identityDigest }, serverConfiguration: { ...pair.serverConfiguration, runtimeEvidenceDigest: substitutedRootRecord.identityDigest } }, options)).toMatchObject({ ok: false });
 		const fabricatedRuntimeBody = { ...runtimeBody, linkedLibraries: runtimeBody.linkedLibraries.map((entry) => `${entry}\nlibfabricated.so => /tmp/libfabricated.so`) };
 		const fabricatedRuntimeRecord = { ...fabricatedRuntimeBody, identityDigest: digest(canonicalJson(fabricatedRuntimeBody)) };
 		await writeFile(runtimeEvidencePath, `${JSON.stringify(fabricatedRuntimeRecord)}\n`);
@@ -538,7 +554,7 @@ describe("adjudicator operator workflow", () => {
 		expect(result).toMatchObject({
 			evidencePath: join(evidenceDirectory, "model-inspection-incumbent-qwen3-coder-30b-a3b.json"),
 			sha256: digest(Buffer.concat(chunks)),
-			candidateIdentityMatches: true,
+			candidateIdentityMatches: false,
 		});
 		const evidence = JSON.parse(await readFile(result.evidencePath, "utf8")) as Record<string, unknown>;
 		expect(evidence).toMatchObject({
@@ -549,7 +565,8 @@ describe("adjudicator operator workflow", () => {
 			sizeBytes: Buffer.concat(chunks).length,
 			sha256: result.sha256,
 			ggufMetadata: { version: 3, generalName: "Qwen3-Coder-30B-A3B-Instruct", architecture: "qwen3moe", fileType: 12 },
-			candidateIdentityMatches: true,
+			candidateIdentityMatches: false,
+			identityMismatchReason: expect.stringContaining("Q3_K family"),
 			verificationLevel: "bounded-header-without-pinned-runtime-checker",
 		});
 		expect(evidence.identityDigest).toMatch(/^[a-f0-9]{64}$/);
@@ -601,6 +618,22 @@ describe("adjudicator operator workflow", () => {
 				},
 			},
 		});
+	});
+
+	it("redacts sensitive environment values from failing and timed-out command evidence", async () => {
+		const capability = "warmup-capability-must-not-leak-0123456789";
+		const apiKey = "api-key-must-not-leak-9876543210";
+		const env = { MRGR_ADJUDICATOR_WARMUP_CAPABILITY: capability, CAMPAIGN_API_KEY: apiKey };
+		const script = "process.stdout.write('public stdout ' + process.env.MRGR_ADJUDICATOR_WARMUP_CAPABILITY + '\\n'); process.stderr.write('public stderr ' + process.env.CAMPAIGN_API_KEY + '\\n');";
+		const failed = await runBoundedCommand({ executable: process.execPath, args: ["-e", `${script} process.exit(9);`], env }, { timeoutMs: 2_000, maximumOutputBytes: 4_096 });
+		const timedOut = await runBoundedCommand({ executable: process.execPath, args: ["-e", `${script} setInterval(() => {}, 1000);`], env }, { timeoutMs: 100, maximumOutputBytes: 4_096 });
+		for (const result of [failed, timedOut]) {
+			expect(result).toMatchObject({ ok: false, error: { details: { executable: process.execPath, args: expect.any(Array), stdout: expect.stringContaining("public stdout"), stderr: expect.stringContaining("public stderr") } } });
+			const serialized = JSON.stringify(result);
+			expect(serialized).not.toContain(capability);
+			expect(serialized).not.toContain(apiKey);
+			expect(serialized).toContain("[REDACTED]");
+		}
 	});
 
 	it("rejects unsafe raw CLI paths and missing explicit oneAPI tools before starting a build", async () => {

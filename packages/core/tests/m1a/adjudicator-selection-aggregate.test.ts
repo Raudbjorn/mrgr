@@ -18,6 +18,8 @@ import { main as aggregateMain } from "../../../../evidence/h0/_adjudicator_sele
 import { canonicalStageCompletion, validateCanonicalSelectionAggregateEvidence, validateCanonicalStageCompletionEvidence } from "../../../../evidence/h0/_adjudicator_selection_operator.js";
 
 const temporaryDirectories: string[] = [];
+const CHECKED_IN_PLAN_PATH = fileURLToPath(new URL("../../../../evidence/h0/adjudicator-selection/campaign-plan.json", import.meta.url));
+const CHECKED_IN_PLAN_SHA256 = "483df37d669cd53074fce1d9cd0ddda4af16a6bc280f3466d56547de21623df7";
 
 async function temporaryDirectory(): Promise<string> {
 	const directory = await mkdtemp(join(tmpdir(), "mrgr-adjudicator-aggregate-"));
@@ -99,6 +101,8 @@ async function writeCampaignFixture(options: FixtureOptions = {}): Promise<{
 		await mkdir(join(directory, "records"), { recursive: true });
 		const manifest: CampaignManifest = {
 			campaignId: "fixture-campaign",
+			artifactStamp: "2026-09-01",
+			execution: { date: "2026-09-02", timezone: "Atlantic/Reykjavik" },
 			stage,
 			corpus: { path: "../frozen-triples.jsonl", sha256: sha256(corpus) },
 			decisionSchema: { path: "../decision-schema.json", sha256: sha256(schema), value: JSON.parse(schema) },
@@ -254,6 +258,14 @@ describe("adjudicator-selection campaign aggregation", () => {
 
 		expect(result).toMatchObject({ ok: false, error: { kind: "startup" } });
 		if (!result.ok) expect(result.error.message).toBe("existing record identity does not match current pair");
+	});
+
+	it("rejects a cross-stage execution-boundary substitution", async () => {
+		const fixture = await writeCampaignFixture();
+		const path = join(fixture.root, "quality", "manifest.json");
+		const manifest = JSON.parse(await readFile(path, "utf8"));
+		await writeFile(path, JSON.stringify({ ...manifest, execution: { date: "2026-09-01", timezone: "Atlantic/Reykjavik" } }) + "\n");
+		expect(await aggregateCampaign({ campaignRoot: fixture.root })).toMatchObject({ ok: false, error: { kind: "startup", message: expect.stringContaining("execution boundary") } });
 	});
 
 	it("rejects a transplanted canonical digest from another planned call", async () => {
@@ -456,10 +468,8 @@ describe("adjudicator-selection campaign aggregation", () => {
 	});
 
 	it("aggregates an all-skipped matrix without inventing a winner or measurements", async () => {
-		const skippedPairs = [
-			{ pairId: "incumbent", modelName: "incumbent-model", backend: "sycl", reason: "isolated runtime build timed out" },
-			{ pairId: "challenger-a", modelName: "challenger-a-model", backend: "vulkan", reason: "candidate model is unavailable" },
-		];
+		const checkedInPlan = JSON.parse(await readFile(CHECKED_IN_PLAN_PATH, "utf8")) as { candidates: Array<{ candidateId: string; modelName: string }>; matrix: Array<{ pairId: string; candidateId: string; backend: string }> };
+		const skippedPairs = checkedInPlan.matrix.map((row) => ({ pairId: row.pairId, modelName: checkedInPlan.candidates.find((candidate) => candidate.candidateId === row.candidateId)!.modelName, backend: row.backend, reason: "explicit fixture unexecuted reason" }));
 		const fixture = await writeCampaignFixture({
 			compatibilityPairs: [],
 			qualityPairs: [],
@@ -471,31 +481,48 @@ describe("adjudicator-selection campaign aggregation", () => {
 		for (const stage of ["compatibility", "quality"] as const) {
 			const manifestPath = join(fixture.root, stage, "manifest.json");
 			const manifest = JSON.parse(await readFile(manifestPath, "utf8")) as CampaignManifest;
-			await writeFile(manifestPath, JSON.stringify({ ...manifest, corpus: { ...manifest.corpus, sha256: sha256(corpusDescriptor) } }, null, 2) + "\n");
+			await writeFile(manifestPath, JSON.stringify({ ...manifest, incumbentPairId: checkedInPlan.matrix[0]!.pairId, campaignPlan: { path: CHECKED_IN_PLAN_PATH, sha256: CHECKED_IN_PLAN_SHA256 }, corpus: { ...manifest.corpus, sha256: sha256(corpusDescriptor) } }, null, 2) + "\n");
 		}
 
 		const result = await aggregateCampaign({ campaignRoot: fixture.root });
 
 		if (!result.ok) throw new Error(result.error.message);
 		expect(result.value.pairs).toEqual([]);
-		expect(result.value.skippedPairs).toHaveLength(2);
+		expect(result.value.skippedPairs).toHaveLength(12);
 		expect(result.value.comparisons).toEqual([]);
 		expect(result.value.selection).toMatchObject({
 			status: "unexecuted",
 			winnerPairId: null,
 			reason: "Every matrix pair is explicitly unexecuted; no compatibility or quality measurement exists.",
-			unexecutedPairIds: ["challenger-a", "incumbent"],
+			unexecutedPairIds: expect.arrayContaining(checkedInPlan.matrix.map((row) => row.pairId)),
 		});
 		const report = renderCampaignReport(result.value);
 		expect(report).toContain("**Selection outcome: unexecuted.**");
 		expect(report).toContain("Every matrix pair is explicitly unexecuted");
 		expect(report).toContain("q8_0/turbo4 and q8_0/turbo3 are unexecuted because no selected winner exists.");
 		expect(report).not.toContain("Winner: **null**");
+		expect(report).toContain("Artifact stamp: 2026-09-01 (campaign/destination label only; not execution time).");
+		expect(report).toContain("Execution boundary: 2026-09-02 (Atlantic/Reykjavik).");
+		expect(report).not.toContain("Execution boundary: 2026-09-01");
 		await writeFile(join(fixture.root, "frozen-triples.jsonl"), `${corpusDescriptor}changed\n`);
 		expect(await aggregateCampaign({ campaignRoot: fixture.root })).toMatchObject({
 			ok: false,
 			error: { kind: "startup", message: "corpus SHA-256 does not match manifest" },
 		});
+	});
+
+	it("rejects deleted, substituted, and two-row all-skipped matrices", async () => {
+		const plan = JSON.parse(await readFile(CHECKED_IN_PLAN_PATH, "utf8")) as { candidates: Array<{ candidateId: string; modelName: string }>; matrix: Array<{ pairId: string; candidateId: string; backend: string }> };
+		const exact = plan.matrix.map((row) => ({ pairId: row.pairId, modelName: plan.candidates.find((candidate) => candidate.candidateId === row.candidateId)!.modelName, backend: row.backend, reason: "unexecuted" }));
+		for (const mutated of [exact.slice(0, -1), exact.map((row, index) => index === 3 ? { ...row, pairId: "substituted-row" } : row), exact.slice(0, 2)]) {
+			const fixture = await writeCampaignFixture({ compatibilityPairs: [], qualityPairs: [], compatibilitySkippedPairs: mutated, qualitySkippedPairs: mutated });
+			for (const stage of ["compatibility", "quality"] as const) {
+				const path = join(fixture.root, stage, "manifest.json");
+				const manifest = JSON.parse(await readFile(path, "utf8"));
+				await writeFile(path, JSON.stringify({ ...manifest, incumbentPairId: plan.matrix[0]!.pairId, campaignPlan: { path: CHECKED_IN_PLAN_PATH, sha256: CHECKED_IN_PLAN_SHA256 } }) + "\n");
+			}
+			expect(await aggregateCampaign({ campaignRoot: fixture.root })).toMatchObject({ ok: false, error: { kind: "startup", message: expect.stringMatching(/twelve-cell|matrix row/) } });
+		}
 	});
 
 	it("renders byte-identical stable JSON and Markdown without volatile timestamps", async () => {

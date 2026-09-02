@@ -2,6 +2,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { constants, existsSync, fstatSync, openSync, readFileSync, unlinkSync, writeSync, closeSync } from "node:fs";
 import { mkdir, open } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { validateDecision } from "./decision.js";
 import { validateSafeMutationPath } from "./path-safety.js";
@@ -23,6 +24,22 @@ export const CAMPAIGN_RECORDS_MAX_BYTES = 33_554_432;
 export const CAMPAIGN_WARMUP_EVIDENCE_MAX_BYTES = 65_536;
 export const PINNED_RUNTIME_REPOSITORY = "https://github.com/Raudbjorn/ggml-llama.cpp";
 export const PINNED_RUNTIME_COMMIT = "ca41ef399ad791c53e17c5bccc92aa5663287bf4";
+const CHECKED_IN_CAMPAIGN_PLAN_PATH = fileURLToPath(new URL("./campaign-plan.json", import.meta.url));
+const CHECKED_IN_CAMPAIGN_PLAN_SHA256 = "483df37d669cd53074fce1d9cd0ddda4af16a6bc280f3466d56547de21623df7";
+const EXACT_ALL_SKIPPED_MATRIX = [
+	["incumbent-qwen3-coder-30b-a3b-sycl", "Qwen3-Coder-30B-A3B-Instruct-UD-Q3_K_XL", "sycl"],
+	["incumbent-qwen3-coder-30b-a3b-vulkan", "Qwen3-Coder-30B-A3B-Instruct-UD-Q3_K_XL", "vulkan"],
+	["incumbent-qwen3-coder-30b-a3b-openvino-stateless", "Qwen3-Coder-30B-A3B-Instruct-UD-Q3_K_XL", "openvino-stateless"],
+	["gpt-oss-20b-sycl", "gpt-oss-20b", "sycl"],
+	["gpt-oss-20b-vulkan", "gpt-oss-20b", "vulkan"],
+	["gpt-oss-20b-openvino-stateless", "gpt-oss-20b", "openvino-stateless"],
+	["gemma-4-12b-sycl", "bartowski/gemma-4-12B-it", "sycl"],
+	["gemma-4-12b-vulkan", "bartowski/gemma-4-12B-it", "vulkan"],
+	["gemma-4-12b-openvino-stateless", "bartowski/gemma-4-12B-it", "openvino-stateless"],
+	["qwen3-14b-official-sycl", "Qwen/Qwen3-14B-GGUF", "sycl"],
+	["qwen3-14b-official-vulkan", "Qwen/Qwen3-14B-GGUF", "vulkan"],
+	["qwen3-14b-official-openvino-stateless", "Qwen/Qwen3-14B-GGUF", "openvino-stateless"],
+] as const;
 const SECRET_KEY = /(?:api[-_]?key|authorization|password|secret|(?:access|auth|bearer|id|refresh|session)[-_]?token|(?:^|[-_])token(?:$|[-_]))/i;
 /** Exhaustive map: adding a Task 1 FailureKind requires an explicit resume policy. */
 const FAILURE_KINDS: Readonly<Record<FailureKind, true>> = {
@@ -56,6 +73,10 @@ export interface CampaignSkippedPair {
 
 export interface CampaignManifest {
 	readonly campaignId: string;
+	/** Stable campaign/destination label; not the execution date. */
+	readonly artifactStamp: string;
+	readonly execution: Readonly<{ date: string; timezone: string }>;
+	readonly campaignPlan?: Readonly<{ path: string; sha256: string }>;
 	readonly stage: "compatibility" | "quality";
 	readonly corpus: Readonly<{ path: string; sha256: string }>;
 	readonly decisionSchema: Readonly<{ path: string; sha256: string; value: unknown }>;
@@ -236,6 +257,8 @@ export function validateCampaignManifest(manifest: unknown, allowNonLoopback: bo
 	if (secretPath !== null) return failure("startup", `manifest contains a secret-like key at ${secretPath}`);
 	const value = manifest as Partial<CampaignManifest>;
 	if (typeof value.campaignId !== "string" || value.campaignId.trim() === "") return failure("startup", "manifest campaignId is required");
+	if (value.artifactStamp !== "2026-09-01") return failure("startup", "manifest artifactStamp must be the required 2026-09-01 campaign/destination label");
+	if (!isRecord(value.execution) || value.execution.date !== "2026-09-02" || value.execution.timezone !== "Atlantic/Reykjavik") return failure("startup", "manifest execution boundary must be 2026-09-02 in Atlantic/Reykjavik");
 	if (value.stage !== "compatibility" && value.stage !== "quality") return failure("startup", "manifest stage must be compatibility or quality");
 	if (!isRecord(value.corpus) || typeof value.corpus.path !== "string" || !SHA256.test(value.corpus.sha256 ?? "")) return failure("startup", "manifest corpus path and lowercase sha256 are required");
 	if (!isRecord(value.decisionSchema) || typeof value.decisionSchema.path !== "string" || !SHA256.test(value.decisionSchema.sha256 ?? "") || value.decisionSchema.value === undefined) return failure("startup", "manifest decisionSchema path, value, and lowercase sha256 are required");
@@ -290,11 +313,22 @@ export function validateCampaignManifest(manifest: unknown, allowNonLoopback: bo
 		}
 	}
 	if (pairs.length === 0 && skippedPairs.length === 0) return failure("startup", "an all-skipped aggregation manifest must contain explicit skippedPairs");
+	if (pairs.length === 0 && (!isRecord(value.campaignPlan) || typeof value.campaignPlan.path !== "string" || !SHA256.test(typeof value.campaignPlan.sha256 === "string" ? value.campaignPlan.sha256 : ""))) return failure("startup", "an all-skipped aggregation manifest must bind a campaign plan path and SHA-256");
+	if (pairs.length === 0) {
+		if (skippedPairs.length !== EXACT_ALL_SKIPPED_MATRIX.length) return failure("startup", "all-skipped aggregation must contain the exact ordered twelve-cell matrix");
+		for (const [index, expected] of EXACT_ALL_SKIPPED_MATRIX.entries()) {
+			const skipped = skippedPairs[index];
+			if (skipped === undefined || skipped.pairId !== expected[0] || skipped.modelName !== expected[1] || skipped.backend !== expected[2]) return failure("startup", `all-skipped aggregation matrix row ${index + 1} does not match the checked-in campaign plan`);
+		}
+	}
 	if ((pairs.length > 0 && !runnablePairIds.has(value.incumbentPairId)) || (pairs.length === 0 && !ids.has(value.incumbentPairId))) return failure("startup", "manifest incumbentPairId must identify a runnable pair, except in an explicitly all-skipped aggregation manifest");
 	return {
 		ok: true,
 		value: {
 			campaignId: value.campaignId,
+			artifactStamp: value.artifactStamp,
+			execution: { date: value.execution.date as string, timezone: value.execution.timezone as string },
+			...(value.campaignPlan === undefined ? {} : { campaignPlan: { path: value.campaignPlan.path, sha256: value.campaignPlan.sha256 } }),
 			stage: value.stage,
 			corpus: { path: value.corpus.path, sha256: value.corpus.sha256 },
 			decisionSchema: { path: value.decisionSchema.path, sha256: value.decisionSchema.sha256, value: cloneJson(value.decisionSchema.value) },
@@ -340,7 +374,15 @@ export async function loadCampaignManifest(manifestPath: string, allowNonLoopbac
 	if (!bytes.ok) return bytes;
 	let parsed: unknown;
 	try { parsed = JSON.parse(bytes.value.toString("utf8")); } catch (error) { return failure("startup", `could not read manifest: ${(error as Error).message}`); }
-	return validateCampaignManifest(parsed, allowNonLoopback, allowAllSkipped);
+	const validated = validateCampaignManifest(parsed, allowNonLoopback, allowAllSkipped);
+	if (!validated.ok || validated.value.pairs.length > 0) return validated;
+	const descriptor = validated.value.campaignPlan!;
+	const planPath = resolveManifestPath(manifestPath, descriptor.path);
+	if (planPath !== CHECKED_IN_CAMPAIGN_PLAN_PATH || descriptor.sha256 !== CHECKED_IN_CAMPAIGN_PLAN_SHA256) return failure("startup", "all-skipped aggregation must bind the exact checked-in campaign plan path and SHA-256");
+	const planBytes = await readBoundedCampaignFile(planPath, CAMPAIGN_MANIFEST_MAX_BYTES, "checked-in campaign plan");
+	if (!planBytes.ok) return planBytes;
+	if (sha256(planBytes.value) !== descriptor.sha256) return failure("startup", "checked-in campaign plan SHA-256 does not match the all-skipped manifest");
+	return validated;
 }
 
 async function loadPlan(options: Pick<RunCampaignPairOptions, "manifestPath" | "pairId" | "allowNonLoopback">): Promise<Result<CampaignPlan>> {
@@ -400,6 +442,9 @@ export function campaignIdentityDigest(plan: CampaignPlan, call: PlannedCall): s
 	return sha256(canonicalJson({
 		campaign: {
 			campaignId: plan.manifest.campaignId,
+			artifactStamp: plan.manifest.artifactStamp,
+			execution: plan.manifest.execution,
+			...(plan.manifest.campaignPlan === undefined ? {} : { campaignPlan: plan.manifest.campaignPlan }),
 			stage: plan.manifest.stage,
 			seed: plan.manifest.seed,
 			postWarmupRequestLimitMs: plan.manifest.postWarmupRequestLimitMs,
@@ -423,6 +468,9 @@ export function campaignPairIdentityDigest(plan: CampaignPlan): string {
 	return sha256(canonicalJson({
 		campaign: {
 			campaignId: plan.manifest.campaignId,
+			artifactStamp: plan.manifest.artifactStamp,
+			execution: plan.manifest.execution,
+			...(plan.manifest.campaignPlan === undefined ? {} : { campaignPlan: plan.manifest.campaignPlan }),
 			stage: plan.manifest.stage,
 			seed: plan.manifest.seed,
 			postWarmupRequestLimitMs: plan.manifest.postWarmupRequestLimitMs,

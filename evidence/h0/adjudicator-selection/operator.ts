@@ -343,6 +343,10 @@ export function buildRuntimeCommands(plan: OperatorPlan, options: {
 					"-DBUILD_SHARED_LIBS=ON",
 					...(options.cCompiler === undefined ? [] : [`-DCMAKE_C_COMPILER=${options.cCompiler}`, `-DCMAKE_CXX_COMPILER=${options.cxxCompiler}`, "-DCMAKE_C_COMPILER_LAUNCHER=", "-DCMAKE_CXX_COMPILER_LAUNCHER="]),
 					...(options.backend === "sycl" ? [
+						`-DONEAPI_ROOT=${options.oneapiRoot!}`,
+						`-DCMPLR_ROOT=${join(options.oneapiRoot!, "compiler", "latest")}`,
+						`-DMKLROOT=${join(options.oneapiRoot!, "mkl", "latest")}`,
+						`-DTBBROOT=${join(options.oneapiRoot!, "tbb", "latest")}`,
 						`-DMKL_DIR=${join(options.oneapiRoot!, "mkl", "latest", "lib", "cmake", "mkl")}`,
 						`-DTBB_DIR=${join(options.oneapiRoot!, "tbb", "latest", "lib", "cmake", "tbb")}`,
 						`-DCMAKE_CXX_FLAGS=-I${join(options.oneapiRoot!, "mkl", "latest", "include")}`,
@@ -510,8 +514,19 @@ export function validateRuntimeBuildEvidence(plan: OperatorPlan, evidence: {
 		`GGML_OPENVINO:BOOL=${expectedFlags.openvino}`,
 	];
 	if (evidence.backend === "sycl") {
-		requiredCacheLines.push("CMAKE_C_COMPILER_LAUNCHER:STRING=", "CMAKE_CXX_COMPILER_LAUNCHER:STRING=", "CMAKE_CXX_FLAGS:STRING=-I/opt/intel/oneapi/mkl/latest/include", "GGML_SYCL_DEVICE_ARCH:STRING=acm-g10");
-		if (!/^CMAKE_C_COMPILER:FILEPATH=.*\/icx$/m.test(evidence.cmakeCache) || !/^CMAKE_CXX_COMPILER:FILEPATH=.*\/icpx$/m.test(evidence.cmakeCache)) return failure("process", "SYCL CMake cache does not prove explicit icx/icpx compilers");
+		requiredCacheLines.push(
+			"CMAKE_C_COMPILER_LAUNCHER:STRING=",
+			"CMAKE_CXX_COMPILER_LAUNCHER:STRING=",
+			"CMAKE_CXX_FLAGS:STRING=-I/opt/intel/oneapi/mkl/latest/include",
+			"ONEAPI_ROOT:UNINITIALIZED=/opt/intel/oneapi",
+			"CMPLR_ROOT:UNINITIALIZED=/opt/intel/oneapi/compiler/latest",
+			"MKLROOT:UNINITIALIZED=/opt/intel/oneapi/mkl/latest",
+			"TBBROOT:UNINITIALIZED=/opt/intel/oneapi/tbb/latest",
+			"MKL_DIR:UNINITIALIZED=/opt/intel/oneapi/mkl/latest/lib/cmake/mkl",
+			"TBB_DIR:UNINITIALIZED=/opt/intel/oneapi/tbb/latest/lib/cmake/tbb",
+			"GGML_SYCL_DEVICE_ARCH:STRING=acm-g10",
+		);
+		if (!/^CMAKE_C_COMPILER:[^=]+=\/opt\/intel\/oneapi\/compiler\/latest\/bin\/icx$/m.test(evidence.cmakeCache) || !/^CMAKE_CXX_COMPILER:[^=]+=\/opt\/intel\/oneapi\/compiler\/latest\/bin\/icpx$/m.test(evidence.cmakeCache)) return failure("process", "SYCL CMake cache does not prove the exact explicit icx/icpx compilers");
 	}
 	if (!requiredCacheLines.every((line) => evidence.cmakeCache.split(/\r?\n/).includes(line))) return failure("process", "CMake cache does not prove an isolated Release build with exactly one requested backend");
 	const expectedNames = ["llama-server", "llama-cli", "llama-bench", "llama-tokenize", "llama-gguf"];
@@ -546,21 +561,20 @@ export function validateModelEvidence(plan: OperatorPlan, evidence: {
 	readonly candidateId: string;
 	readonly expectedSha256: string;
 	readonly actualSha256: string;
-	readonly metadataOutput: string;
-}): OperatorResult<Readonly<{ candidate: OperatorCandidate; sha256: string; metadataOutput: string }>> {
+	readonly metadata: GgufMetadataIdentity;
+}): OperatorResult<Readonly<{ candidate: OperatorCandidate; sha256: string; metadata: GgufMetadataIdentity }>> {
 	const validated = validateOperatorPlan(plan);
 	if (!validated.ok) return validated;
 	const candidate = plan.candidates.find((entry) => entry.candidateId === evidence.candidateId);
 	if (candidate === undefined) return failure("usage", `unknown candidate id: ${evidence.candidateId}`);
 	if (!/^[a-f0-9]{64}$/.test(evidence.expectedSha256) || evidence.actualSha256 !== evidence.expectedSha256) return failure("process", "model SHA-256 is malformed or does not match the operator-supplied expected digest");
 	const expectedName = MODEL_METADATA_NAME[candidate.candidateId];
-	const metadataName = /^general\.name\s*=\s*(.+)$/im.exec(evidence.metadataOutput)?.[1]?.trim();
 	const normalizeName = (value: string): string => value.toLowerCase().replace(/[^a-z0-9]/g, "");
-	if (expectedName === undefined || metadataName === undefined || !normalizeName(metadataName).includes(normalizeName(expectedName))) return failure("process", "GGUF metadata does not identify the exact candidate model");
-	if (!new RegExp(`general\\.file_type\\s*=.*\\b${candidate.ggufQuant}\\b`, "i").test(evidence.metadataOutput)) return failure("process", `GGUF metadata does not identify quant ${candidate.ggufQuant}`);
-	if (!/general\.architecture\s*=\s*\S+/i.test(evidence.metadataOutput)) return failure("process", "GGUF metadata does not contain general.architecture");
-	if (!/general\.name\s*=\s*\S+/i.test(evidence.metadataOutput)) return failure("process", "GGUF metadata does not contain general.name");
-	return { ok: true, value: { candidate, sha256: evidence.actualSha256, metadataOutput: evidence.metadataOutput } };
+	if (expectedName === undefined || !normalizeName(evidence.metadata.generalName).includes(normalizeName(expectedName))) return failure("process", "GGUF metadata does not identify the exact candidate model");
+	const expectedFileType = candidate.candidateId === "incumbent-qwen3-coder-30b-a3b" ? 12 : 15;
+	if (evidence.metadata.fileType !== expectedFileType) return failure("process", `GGUF numeric general.file_type ${evidence.metadata.fileType} does not match the candidate family`);
+	if (evidence.metadata.architecture.trim() === "") return failure("process", "GGUF metadata does not contain general.architecture");
+	return { ok: true, value: { candidate, sha256: evidence.actualSha256, metadata: evidence.metadata } };
 }
 
 export interface GgufMetadataIdentity {
@@ -722,6 +736,14 @@ export async function runBoundedCommand(spec: CommandSpec, limits: { readonly ti
 	if (!Number.isInteger(limits.timeoutMs) || limits.timeoutMs < 1 || !Number.isInteger(limits.maximumOutputBytes) || limits.maximumOutputBytes < 1) return failure("usage", "command limits must be positive integers");
 	const abortSignal = currentOperatorAbortSignal();
 	if (abortSignal?.aborted === true || operatorWorkIsAborted()) return failure("process", "operator command was aborted before spawn");
+	const effectiveEnvironment = spec.env === undefined ? process.env : { ...process.env, ...spec.env };
+	const secretValues = Object.entries(effectiveEnvironment)
+		.filter(([key, value]) => value !== undefined && /(?:api[-_]?key|authorization|capability|password|secret|token)/i.test(key))
+		.map(([, value]) => value!)
+		.filter((value) => value.length > 0)
+		.sort((left, right) => right.length - left.length);
+	const redact = (value: string): string => secretValues.reduce((output, secret) => output.split(secret).join("[REDACTED]"), value);
+	const safeArgs = spec.args.map(redact);
 	return new Promise((resolveResult) => {
 		let settled = false;
 		let timedOut = false;
@@ -736,7 +758,7 @@ export async function runBoundedCommand(spec: CommandSpec, limits: { readonly ti
 		const stderr: Buffer[] = [];
 		const child = spawn(spec.executable, [...spec.args], {
 			cwd: spec.cwd,
-			env: spec.env === undefined ? process.env : { ...process.env, ...spec.env },
+			env: effectiveEnvironment,
 			stdio: [spec.stdin === undefined ? "ignore" : "pipe", "pipe", "pipe"],
 			detached: process.platform !== "win32",
 			shell: false,
@@ -753,12 +775,13 @@ export async function runBoundedCommand(spec: CommandSpec, limits: { readonly ti
 		const finishAfterCleanup = (): void => {
 			if (cleanup !== null) return;
 			cleanup = terminateOwnedProcessGroup(child.pid).then(() => {
-				if (cancelled) return finish(failure("process", "operator command was aborted", { executable: spec.executable }));
-				if (timedOut) return finish(failure("timeout", `command exceeded ${limits.timeoutMs}ms`, { executable: spec.executable }));
-				if (outputExceeded) return finish(failure("output-limit", `command output exceeded ${limits.maximumOutputBytes} bytes`, { executable: spec.executable }));
+				const output = { executable: redact(spec.executable), args: safeArgs, stdout: redact(Buffer.concat(stdout).toString("utf8")), stderr: redact(Buffer.concat(stderr).toString("utf8")) };
+				if (cancelled) return finish(failure("process", "operator command was aborted", output));
+				if (timedOut) return finish(failure("timeout", `command exceeded ${limits.timeoutMs}ms`, { ...output, timeoutMs: limits.timeoutMs }));
+				if (outputExceeded) return finish(failure("output-limit", `command output exceeded ${limits.maximumOutputBytes} bytes`, { ...output, maximumOutputBytes: limits.maximumOutputBytes }));
 				const exitCode = leaderExitCode ?? (leaderSignal === null ? 1 : 128);
-				const value = { exitCode, stdout: Buffer.concat(stdout).toString("utf8"), stderr: Buffer.concat(stderr).toString("utf8") };
-				return exitCode === 0 ? finish({ ok: true, value }) : finish(failure("process", `command exited with status ${exitCode}`, { executable: spec.executable, ...value }));
+				const value = { exitCode, stdout: output.stdout, stderr: output.stderr };
+				return exitCode === 0 ? finish({ ok: true, value }) : finish(failure("process", `command exited with status ${exitCode}`, { ...output, exitCode }));
 			});
 		};
 		const onAbort = (): void => {

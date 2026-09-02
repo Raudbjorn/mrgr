@@ -3,10 +3,12 @@ import { createServer } from "node:http";
 import type { Socket } from "node:net";
 import { mkdtemp, mkdir, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 
 import {
 	campaignPairIdentityDigest,
+	loadCampaignManifest,
 	planCampaignPair,
 	runCampaignPair,
 	type CampaignManifest,
@@ -59,6 +61,8 @@ async function writeFixtureManifest(
 	await writeFile(schemaPath, schema);
 	const manifest: CampaignManifest = {
 		campaignId: "fixture-campaign",
+		artifactStamp: "2026-09-01",
+		execution: { date: "2026-09-02", timezone: "Atlantic/Reykjavik" },
 		stage,
 		corpus: { path: "frozen-triples.jsonl", sha256: sha256(corpus) },
 		decisionSchema: { path: "decision-schema.json", sha256: sha256(schema), value: JSON.parse(schema) },
@@ -143,6 +147,18 @@ afterEach(async () => {
 });
 
 describe("adjudicator selection campaign runner", () => {
+	it("rejects the exact all-skipped campaign manifest for execution while aggregation-only loading accepts it", async () => {
+		const manifestPath = fileURLToPath(new URL("../../../../evidence/h0/adjudicator-selection/2026-09-01-local-arc-a770-ca41ef399ad7/compatibility/manifest.json", import.meta.url));
+		expect(await loadCampaignManifest(manifestPath)).toMatchObject({ ok: false, error: { kind: "startup", message: "manifest pairs must be a non-empty array" } });
+		expect(await loadCampaignManifest(manifestPath, true, true)).toMatchObject({ ok: true, value: { pairs: [], skippedPairs: expect.any(Array) } });
+		const directory = await fixtureDirectory();
+		for (const campaignPlan of [{ path: "../../campaign-plan.json", sha256: "0".repeat(64) }, { path: "/tmp/substituted-plan.json", sha256: "483df37d669cd53074fce1d9cd0ddda4af16a6bc280f3466d56547de21623df7" }]) {
+			const path = join(directory, "manifest.json");
+			const exact = JSON.parse(await readFile(manifestPath, "utf8"));
+			await writeFile(path, JSON.stringify({ ...exact, campaignPlan }) + "\n");
+			expect(await loadCampaignManifest(path, true, true)).toMatchObject({ ok: false, error: { kind: "startup", message: expect.stringContaining("exact checked-in campaign plan") } });
+		}
+	});
 	it("rejects a symlinked records directory before direct-runner lock or record mutation", async () => {
 		const directory = await fixtureDirectory();
 		const { manifestPath } = await writeFixtureManifest(directory, "compatibility");
