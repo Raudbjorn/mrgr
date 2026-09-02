@@ -1,4 +1,5 @@
-import { copyFile, chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { spawn } from "node:child_process";
+import { copyFile, chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, truncate, writeFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -539,6 +540,54 @@ describe("adjudicator operator workflow", () => {
 		expect(await operatorMain(["build-runtime", "--plan", PLAN_PATH, "--source", "/mnt/mrgr/research-models", "--build-root", "/tmp/campaign-build", "--backend", "sycl", "--jobs", "1"], io)).toBe(2);
 		expect(errors.join("\n")).toMatch(/absolute path|protected system root|--icx/);
 	});
+
+	it("rejects the filesystem root itself before any operator mutation", async () => {
+		expect(await operatorModule.validateSafeDestinationPath("/", "campaign output")).toMatchObject({ ok: false, error: { kind: "usage" } });
+		await expect(atomicWriteJson("/", { forbidden: true })).rejects.toThrow(/protected|root/i);
+	});
+
+	it("cancels a child-free model hash on SIGTERM before the later checker can spawn", async () => {
+		const directory = await mkdtemp("/tmp/operator signal hash ");
+		temporaryDirectories.push(directory);
+		const modelPath = join(directory, "large-gemma.gguf");
+		const chunks: Buffer[] = [Buffer.from("GGUF")];
+		const u32 = (value: number): void => { const bytes = Buffer.alloc(4); bytes.writeUInt32LE(value); chunks.push(bytes); };
+		const u64 = (value: number): void => { const bytes = Buffer.alloc(8); bytes.writeBigUInt64LE(BigInt(value)); chunks.push(bytes); };
+		const string = (value: string): void => { const bytes = Buffer.from(value); u64(bytes.length); chunks.push(bytes); };
+		u32(3); u64(0); u64(3);
+		string("general.name"); u32(8); string("bartowski/gemma-4-12B-it");
+		string("general.architecture"); u32(8); string("gemma4");
+		string("general.file_type"); u32(4); u32(15);
+		await writeFile(modelPath, Buffer.concat(chunks));
+		// A large sparse file keeps the CLI inside its child-free hash loop long
+		// enough to target the cancellation boundary without allocating the file.
+		await truncate(modelPath, 8_589_934_592);
+		const expectedSha256 = "0".repeat(64);
+		const markerPath = join(directory, "checker-started");
+		const checkerPath = join(directory, "llama-gguf-marker.mjs");
+		await writeFile(checkerPath, `#!/usr/bin/env node\nimport { writeFileSync } from "node:fs";\nwriteFileSync(${JSON.stringify(markerPath)}, "started\\n");\nprocess.stdout.write("ok\\n");\n`);
+		await chmod(checkerPath, 0o700);
+		const evidenceDirectory = join(directory, "evidence");
+		await mkdir(evidenceDirectory);
+		const tsx = join(REPO_ROOT, "node_modules/.bin/tsx");
+		const child = spawn(tsx, [OPERATOR_PATH, "verify-model", "--plan", PLAN_PATH, "--candidate", "gemma-4-12b", "--model", modelPath, "--gguf-bin", checkerPath, "--expected-sha256", expectedSha256, "--evidence-dir", evidenceDirectory], { stdio: ["ignore", "pipe", "pipe"] });
+		const diagnostics: Buffer[] = [];
+		child.stderr?.on("data", (chunk: Buffer) => diagnostics.push(Buffer.from(chunk)));
+		const closed = new Promise<Readonly<{ code: number | null; signal: NodeJS.Signals | null }>>((resolveClose) => child.once("close", (code, signal) => resolveClose({ code, signal })));
+		// The sparse input takes many seconds to hash on the test host; surviving
+		// this startup window proves the command has entered that child-free phase.
+		await new Promise<void>((resolveWait) => setTimeout(resolveWait, 300));
+		expect(child.exitCode, Buffer.concat(diagnostics).toString("utf8")).toBeNull();
+		const signalledAt = performance.now();
+		child.kill("SIGTERM");
+		const outcome = await Promise.race([closed, new Promise<null>((resolveWait) => setTimeout(() => resolveWait(null), 2_000))]);
+		if (outcome === null) { child.kill("SIGKILL"); await closed; }
+
+		expect(outcome).toEqual({ code: 143, signal: null });
+		expect(performance.now() - signalledAt).toBeLessThan(1_500);
+		await expect(readFile(markerPath)).rejects.toMatchObject({ code: "ENOENT" });
+		expect(await readdir(evidenceDirectory)).toEqual([]);
+	}, 30_000);
 
 	it("rejects a symlinked destination whose resolved ancestor enters a protected root", async () => {
 		const directory = await mkdtemp(join(tmpdir(), "operator symlink guard "));

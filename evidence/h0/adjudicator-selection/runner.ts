@@ -1,9 +1,10 @@
 import { createHash, timingSafeEqual } from "node:crypto";
-import { constants, existsSync, openSync, readFileSync, unlinkSync, writeSync, closeSync } from "node:fs";
+import { constants, existsSync, fstatSync, openSync, readFileSync, unlinkSync, writeSync, closeSync } from "node:fs";
 import { mkdir, open } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 
 import { validateDecision } from "./decision.js";
+import { validateSafeMutationPath } from "./path-safety.js";
 import { buildCampaignMessages, type CampaignTriple } from "./prompts.js";
 import { normalizeResponse } from "./response.js";
 import { parseSourceTags } from "./source-tags.js";
@@ -14,6 +15,7 @@ const GIT_SHA = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
 const PAIR_ID = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/;
 const ARMS: readonly CampaignArm[] = CAMPAIGN_ARMS;
 const MAX_RESPONSE_BYTES = 1_048_576;
+const NO_FOLLOW = constants.O_NOFOLLOW ?? 0;
 export const CAMPAIGN_MANIFEST_MAX_BYTES = 1_048_576;
 export const CAMPAIGN_DECISION_SCHEMA_MAX_BYTES = 1_048_576;
 export const CAMPAIGN_CORPUS_MAX_BYTES = 134_217_728;
@@ -115,6 +117,11 @@ export type ProcessIdentityReader = (pid: number) => ProcessIdentity;
 
 function failure(kind: TypedFailure["kind"], message: string, details?: Record<string, unknown>): Result<never> {
 	return { ok: false, error: { kind, message, ...(details === undefined ? {} : { details }) } };
+}
+
+async function validateRunnerMutationPath(path: string, label: string): Promise<Result<string>> {
+	const safe = await validateSafeMutationPath(path, label);
+	return safe.ok ? safe : failure("startup", safe.message);
 }
 
 function resolveManifestPath(manifestPath: string, value: string): string {
@@ -299,9 +306,9 @@ export function validateCampaignManifest(manifest: unknown, allowNonLoopback: bo
 }
 
 /** Reads at most the declared cap plus one sentinel byte, even if the file changes while open. */
-export async function readBoundedCampaignFile(path: string, maximumBytes: number, label: string): Promise<Result<Buffer>> {
+export async function readBoundedCampaignFile(path: string, maximumBytes: number, label: string, noFollow = false): Promise<Result<Buffer>> {
 	let handle: Awaited<ReturnType<typeof open>>;
-	try { handle = await open(path, "r"); } catch (error) { return failure("startup", `could not read ${label}: ${(error as Error).message}`, { path }); }
+	try { handle = await open(path, noFollow ? constants.O_RDONLY | NO_FOLLOW : "r"); } catch (error) { return failure("startup", `could not read ${label}: ${(error as Error).message}`, { path }); }
 	let result: Result<Buffer>;
 	try {
 		const metadata = await handle.stat();
@@ -443,7 +450,9 @@ async function consumeWarmupEvidence(path: string, plan: CampaignPlan): Promise<
 	delete process.env.MRGR_ADJUDICATOR_WARMUP_CAPABILITY;
 	if (capability === undefined || capability.length < 32 || capability.length > 256) return failure("startup", "a transient operator warmup capability is required");
 	if (!isAbsolute(path)) return failure("startup", "warmup evidence path must be absolute");
-	const bytes = await readBoundedCampaignFile(path, CAMPAIGN_WARMUP_EVIDENCE_MAX_BYTES, "warmup evidence");
+	const safeRead = await validateRunnerMutationPath(path, "warmup evidence");
+	if (!safeRead.ok) return safeRead;
+	const bytes = await readBoundedCampaignFile(safeRead.value, CAMPAIGN_WARMUP_EVIDENCE_MAX_BYTES, "warmup evidence", true);
 	if (!bytes.ok) return bytes;
 	let value: unknown;
 	try { value = JSON.parse(bytes.value.toString("utf8")); } catch { return failure("startup", "warmup evidence is not valid JSON"); }
@@ -456,7 +465,9 @@ async function consumeWarmupEvidence(path: string, plan: CampaignPlan): Promise<
 	for (const [label, sample] of [["cold", value.cold], ["warm", value.warm]] as const) {
 		if (!isRecord(sample) || !exactKeys(sample, ["valid", "elapsedMs"]) || sample.valid !== true || typeof sample.elapsedMs !== "number" || !Number.isFinite(sample.elapsedMs) || sample.elapsedMs < 0) return failure("startup", `warmup evidence has an invalid ${label} request`);
 	}
-	try { unlinkSync(path); } catch (error) { return failure("startup", `could not consume one-shot warmup evidence: ${(error as Error).message}`); }
+	const safeEvidence = await validateRunnerMutationPath(path, "warmup evidence");
+	if (!safeEvidence.ok) return safeEvidence;
+	try { unlinkSync(safeEvidence.value); } catch (error) { return failure("startup", `could not consume one-shot warmup evidence: ${(error as Error).message}`); }
 	return { ok: true, value: true };
 }
 
@@ -507,10 +518,12 @@ export function validateCampaignCallRecord(value: unknown, plan: CampaignPlan, c
 }
 
 async function readExistingKeys(recordPath: string, plan: CampaignPlan): Promise<Result<Set<string>>> {
-	if (!existsSync(recordPath)) return { ok: true, value: new Set() };
+	const safeRecord = await validateRunnerMutationPath(recordPath, "campaign record");
+	if (!safeRecord.ok) return safeRecord;
+	if (!existsSync(safeRecord.value)) return { ok: true, value: new Set() };
 	const keys = new Set<string>();
 	const calls = new Map(plan.calls.map((call) => [campaignRecordKey(call), call]));
-	const bounded = await readBoundedCampaignFile(recordPath, CAMPAIGN_RECORDS_MAX_BYTES, "pair records");
+	const bounded = await readBoundedCampaignFile(safeRecord.value, CAMPAIGN_RECORDS_MAX_BYTES, "pair records", true);
 	if (!bounded.ok) return bounded;
 	try {
 		for (const [lineNumber, line] of bounded.value.toString("utf8").split("\n").entries()) {
@@ -531,9 +544,19 @@ async function readExistingKeys(recordPath: string, plan: CampaignPlan): Promise
 	return { ok: true, value: keys };
 }
 
-function appendJsonl(recordPath: string, record: CampaignCallRecord): void {
-	const fd = openSync(recordPath, constants.O_APPEND | constants.O_CREAT | constants.O_WRONLY, 0o600);
-	try { writeSync(fd, JSON.stringify(record) + "\n", undefined, "utf8"); } finally { closeSync(fd); }
+async function appendJsonl(recordPath: string, record: CampaignCallRecord): Promise<Result<true>> {
+	const safeRecord = await validateRunnerMutationPath(recordPath, "campaign record");
+	if (!safeRecord.ok) return safeRecord;
+	let fd: number;
+	try { fd = openSync(safeRecord.value, constants.O_APPEND | constants.O_CREAT | constants.O_WRONLY | NO_FOLLOW, 0o600); }
+	catch (error) { return failure("startup", `could not open campaign record safely: ${(error as Error).message}`); }
+	try {
+		if (!fstatSync(fd).isFile()) return failure("startup", "campaign record must be a regular file");
+		writeSync(fd, JSON.stringify(record) + "\n", undefined, "utf8");
+		return { ok: true, value: true };
+	} catch (error) {
+		return failure("startup", `could not append campaign record: ${(error as Error).message}`);
+	} finally { closeSync(fd); }
 }
 
 function readProcessIdentity(pid: number): ProcessIdentity {
@@ -551,33 +574,50 @@ function readProcessIdentity(pid: number): ProcessIdentity {
 }
 
 function lockOwnerFromFile(lockPath: string): LockOwner | null {
+	let fd: number | null = null;
 	try {
-		const value: unknown = JSON.parse(readFileSync(lockPath, "utf8"));
+		fd = openSync(lockPath, constants.O_RDONLY | NO_FOLLOW);
+		if (!fstatSync(fd).isFile()) return null;
+		const value: unknown = JSON.parse(readFileSync(fd, "utf8"));
 		if (!isRecord(value) || !exactKeys(value, ["pid", "startTimeTicks"]) || typeof value.pid !== "number" || !Number.isInteger(value.pid) || value.pid <= 0 || typeof value.startTimeTicks !== "string" || !/^\d+$/.test(value.startTimeTicks)) return null;
 		return { pid: value.pid, startTimeTicks: value.startTimeTicks };
 	} catch { return null; }
+	finally { if (fd !== null) closeSync(fd); }
 }
 
-function acquireLock(lockPath: string, processIdentityReader: ProcessIdentityReader): Result<number> {
+async function acquireLock(lockPath: string, processIdentityReader: ProcessIdentityReader): Promise<Result<number>> {
 	const self = processIdentityReader(process.pid);
 	if (self.state !== "present") return failure("startup", "could not determine process start identity for campaign lock");
 	const owner: LockOwner = { pid: process.pid, startTimeTicks: self.startTimeTicks };
 	for (let attempt = 0; attempt < 2; attempt += 1) {
+		const safeLock = await validateRunnerMutationPath(lockPath, "campaign lock");
+		if (!safeLock.ok) return safeLock;
 		try {
-			const fd = openSync(lockPath, "wx", 0o600);
+			const fd = openSync(safeLock.value, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | NO_FOLLOW, 0o600);
 			try { writeSync(fd, JSON.stringify(owner) + "\n", undefined, "utf8"); }
-			catch (error) { closeSync(fd); unlinkSync(lockPath); return failure("startup", `could not write campaign lock: ${(error as Error).message}`); }
+			catch (error) {
+				closeSync(fd);
+				const safeCleanup = await validateRunnerMutationPath(lockPath, "campaign lock cleanup");
+				if (safeCleanup.ok) unlinkSync(safeCleanup.value);
+				return failure("startup", `could not write campaign lock: ${(error as Error).message}`);
+			}
 			return { ok: true, value: fd };
 		} catch (error) {
 			if ((error as NodeJS.ErrnoException).code !== "EEXIST") return failure("startup", `could not acquire campaign lock: ${(error as Error).message}`);
+			const safeExistingLock = await validateRunnerMutationPath(lockPath, "existing campaign lock");
+			if (!safeExistingLock.ok) return safeExistingLock;
 			const recorded = lockOwnerFromFile(lockPath);
 			if (recorded === null) return failure("startup", "campaign lock has invalid ownership metadata; refusing to steal it");
 			const observed = processIdentityReader(recorded.pid);
 			if (observed.state === "present" && observed.startTimeTicks === recorded.startTimeTicks) return failure("startup", `campaign pair is already locked by live pid ${recorded.pid}`);
 			if (observed.state === "unknown") return failure("startup", "campaign lock owner identity is unknown; refusing to steal it");
-			const confirmed = lockOwnerFromFile(lockPath);
+			const safeConfirmedLock = await validateRunnerMutationPath(lockPath, "existing campaign lock");
+			if (!safeConfirmedLock.ok) return safeConfirmedLock;
+			const confirmed = lockOwnerFromFile(safeConfirmedLock.value);
 			if (confirmed === null || confirmed.pid !== recorded.pid || confirmed.startTimeTicks !== recorded.startTimeTicks) return failure("startup", "campaign lock changed during stale-lock recovery; refusing to steal it");
-			try { unlinkSync(lockPath); } catch (unlinkError) { return failure("startup", `could not remove proven-stale campaign lock: ${(unlinkError as Error).message}`); }
+			const safeStaleLock = await validateRunnerMutationPath(lockPath, "stale campaign lock");
+			if (!safeStaleLock.ok) return safeStaleLock;
+			try { unlinkSync(safeStaleLock.value); } catch (unlinkError) { return failure("startup", `could not remove proven-stale campaign lock: ${(unlinkError as Error).message}`); }
 		}
 	}
 	return failure("startup", "campaign lock could not be acquired after stale-lock recovery");
@@ -679,9 +719,14 @@ export async function runCampaignPair(options: RunCampaignPairOptions): Promise<
 	const plan = planned.value;
 	const recordPath = join(plan.campaignDirectory, "records", `${plan.pair.pairId}.jsonl`);
 	if (options.dryRun === true) return { ok: true, value: { planned: plan.calls.length, completed: 0, skipped: 0, recordPath } };
-	try { await mkdir(dirname(recordPath), { recursive: true }); } catch (error) { return failure("startup", `could not create campaign records directory: ${(error as Error).message}`); }
+	const recordsDirectory = dirname(recordPath);
+	const safeRecordsDirectory = await validateRunnerMutationPath(recordsDirectory, "campaign records directory");
+	if (!safeRecordsDirectory.ok) return safeRecordsDirectory;
+	try { await mkdir(safeRecordsDirectory.value, { recursive: true }); } catch (error) { return failure("startup", `could not create campaign records directory: ${(error as Error).message}`); }
+	const safeRecord = await validateRunnerMutationPath(recordPath, "campaign record");
+	if (!safeRecord.ok) return safeRecord;
 	const lockPath = `${recordPath}.lock`;
-	const lock = acquireLock(lockPath, options.processIdentityReader ?? readProcessIdentity);
+	const lock = await acquireLock(lockPath, options.processIdentityReader ?? readProcessIdentity);
 	if (!lock.ok) return lock;
 	try {
 		const existing = await readExistingKeys(recordPath, plan);
@@ -702,12 +747,16 @@ export async function runCampaignPair(options: RunCampaignPairOptions): Promise<
 		for (const call of plan.calls) {
 			if (existing.value.has(campaignRecordKey(call))) { skipped += 1; continue; }
 			const record = await executeCall(plan, call, fetchImpl, warm);
-			try { appendJsonl(recordPath, record); } catch (error) { return failure("startup", `could not append campaign record: ${(error as Error).message}`); }
+			const appended = await appendJsonl(recordPath, record);
+			if (!appended.ok) return appended;
 			completed += 1;
 		}
 		return { ok: true, value: { planned: plan.calls.length, completed, skipped, recordPath } };
 	} finally {
 		try { closeSync(lock.value); } catch { /* Lock cleanup is best effort after the operation's result is fixed. */ }
-		try { unlinkSync(lockPath); } catch { /* A stale lock remains explicit rather than silently allowing a second writer. */ }
+		const safeLockCleanup = await validateRunnerMutationPath(lockPath, "campaign lock cleanup");
+		if (safeLockCleanup.ok) {
+			try { unlinkSync(safeLockCleanup.value); } catch { /* A stale lock remains explicit rather than silently allowing a second writer. */ }
+		}
 	}
 }

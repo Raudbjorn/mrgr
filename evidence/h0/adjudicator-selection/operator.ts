@@ -1,9 +1,11 @@
 import { spawn } from "node:child_process";
 import { readdirSync, readFileSync } from "node:fs";
-import { lstat, open, realpath } from "node:fs/promises";
-import { basename, dirname, isAbsolute, join, normalize, parse, relative, sep } from "node:path";
+import { open } from "node:fs/promises";
+import { basename, dirname, isAbsolute, join, relative } from "node:path";
 
 import { validateDecision } from "./decision.js";
+import { currentOperatorAbortSignal, operatorWorkIsAborted } from "./operator-cancellation.js";
+import { validateSafeMutationPath, validateSafeMutationPathLexically } from "./path-safety.js";
 import { normalizeResponse } from "./response.js";
 import { readBoundedCampaignFile, PINNED_RUNTIME_COMMIT, PINNED_RUNTIME_REPOSITORY, type CampaignManifest } from "./runner.js";
 
@@ -141,46 +143,14 @@ function isPlainHttpLoopback(value: string): boolean {
 	}
 }
 
-const PROTECTED_OUTPUT_ROOTS = ["/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/opt", "/proc", "/run", "/sbin", "/srv", "/sys", "/usr", "/var"] as const;
-
 export function validateSafeOperatorPath(rawPath: string, label: string): OperatorResult<string> {
-	if (!isAbsolute(rawPath) || rawPath.includes("\0")) return failure("usage", `${label} must be an explicit absolute path`);
-	const path = normalize(rawPath);
-	if (PROTECTED_OUTPUT_ROOTS.some((root) => path === root || path.startsWith(`${root}/`))) return failure("usage", `${label} must not be inside a protected system root`);
-	return { ok: true, value: path };
+	const safe = validateSafeMutationPathLexically(rawPath, label);
+	return safe.ok ? safe : failure("usage", safe.message);
 }
 
 export async function validateSafeDestinationPath(rawPath: string, label: string): Promise<OperatorResult<string>> {
-	const lexical = validateSafeOperatorPath(rawPath, label);
-	if (!lexical.ok) return lexical;
-	const parsed = parse(lexical.value);
-	let existing = lexical.value;
-	while (true) {
-		try {
-			await lstat(existing);
-			break;
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code !== "ENOENT") return failure("usage", `${label} cannot be inspected safely: ${(error as Error).message}`);
-			const parent = dirname(existing);
-			if (parent === existing) return failure("usage", `${label} has no inspectable ancestor`);
-			existing = parent;
-		}
-	}
-	let cursor = parsed.root;
-	const existingRelative = relative(parsed.root, existing);
-	for (const component of existingRelative === "" ? [] : existingRelative.split(sep)) {
-		cursor = join(cursor, component);
-		let metadata: Awaited<ReturnType<typeof lstat>>;
-		try { metadata = await lstat(cursor); }
-		catch (error) { return failure("usage", `${label} component cannot be inspected safely: ${(error as Error).message}`); }
-		if (metadata.isSymbolicLink()) return failure("usage", `${label} must not contain symbolic-link components`);
-	}
-	let resolvedAncestor: string;
-	try { resolvedAncestor = await realpath(existing); }
-	catch (error) { return failure("usage", `${label} ancestor cannot be resolved safely: ${(error as Error).message}`); }
-	const resolvedTarget = normalize(join(resolvedAncestor, relative(existing, lexical.value)));
-	if (PROTECTED_OUTPUT_ROOTS.some((root) => resolvedTarget === root || resolvedTarget.startsWith(`${root}/`))) return failure("usage", `${label} resolves inside a protected system root`);
-	return { ok: true, value: lexical.value };
+	const safe = await validateSafeMutationPath(rawPath, label);
+	return safe.ok ? safe : failure("usage", safe.message);
 }
 
 export function serializeBoundedJson(value: unknown, maximumBytes: number): OperatorResult<Buffer> {
@@ -605,6 +575,7 @@ export async function readGgufMetadata(path: string): Promise<OperatorResult<Ggu
 		const buffer = Buffer.alloc(Math.min(metadata.size, GGUF_METADATA_READ_LIMIT_BYTES));
 		let loaded = 0;
 		while (loaded < buffer.length) {
+			if (operatorWorkIsAborted()) return failure("process", "operator command was aborted while reading GGUF metadata");
 			const next = await handle.read(buffer, loaded, buffer.length - loaded, loaded);
 			if (next.bytesRead === 0) break;
 			loaded += next.bytesRead;
@@ -629,6 +600,7 @@ export async function readGgufMetadata(path: string): Promise<OperatorResult<Ggu
 			return value;
 		};
 		const skipValue = (type: number, depth = 0): void => {
+			if (operatorWorkIsAborted()) throw new Error("operator command was aborted while parsing GGUF metadata");
 			if (depth > 8) throw new Error("GGUF metadata nesting exceeds the bounded depth limit");
 			const scalarSizes: Readonly<Record<number, number>> = { 0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8 };
 			if (type === 8) { readString(); return; }
@@ -656,6 +628,7 @@ export async function readGgufMetadata(path: string): Promise<OperatorResult<Ggu
 		let architecture: string | undefined;
 		let fileType: number | undefined;
 		for (let index = 0; index < keyValueCount; index += 1) {
+			if (operatorWorkIsAborted()) return failure("process", "operator command was aborted while parsing GGUF metadata");
 			const key = readString();
 			const type = readU32();
 			if (key === "general.name") {
@@ -742,10 +715,13 @@ export async function terminateOwnedProcessGroups(): Promise<void> {
 export async function runBoundedCommand(spec: CommandSpec, limits: { readonly timeoutMs: number; readonly maximumOutputBytes: number }): Promise<OperatorResult<Readonly<{ exitCode: number; stdout: string; stderr: string }>>> {
 	if (spec.executable === "" || spec.executable.includes("\0") || spec.args.some((argument) => argument.includes("\0"))) return failure("usage", "command executable and arguments must be non-empty/NUL-free");
 	if (!Number.isInteger(limits.timeoutMs) || limits.timeoutMs < 1 || !Number.isInteger(limits.maximumOutputBytes) || limits.maximumOutputBytes < 1) return failure("usage", "command limits must be positive integers");
+	const abortSignal = currentOperatorAbortSignal();
+	if (abortSignal?.aborted === true || operatorWorkIsAborted()) return failure("process", "operator command was aborted before spawn");
 	return new Promise((resolveResult) => {
 		let settled = false;
 		let timedOut = false;
 		let outputExceeded = false;
+		let cancelled = false;
 		let leaderExitCode: number | null = null;
 		let leaderSignal: NodeJS.Signals | null = null;
 		let cleanup: Promise<void> | null = null;
@@ -761,21 +737,29 @@ export async function runBoundedCommand(spec: CommandSpec, limits: { readonly ti
 			shell: false,
 		});
 		registerOwnedProcessGroup(child.pid);
+		let timeout: ReturnType<typeof setTimeout>;
 		const finish = (result: OperatorResult<Readonly<{ exitCode: number; stdout: string; stderr: string }>>): void => {
 			if (settled) return;
 			settled = true;
 			clearTimeout(timeout);
+			abortSignal?.removeEventListener("abort", onAbort);
 			resolveResult(result);
 		};
 		const finishAfterCleanup = (): void => {
 			if (cleanup !== null) return;
 			cleanup = terminateOwnedProcessGroup(child.pid).then(() => {
+				if (cancelled) return finish(failure("process", "operator command was aborted", { executable: spec.executable }));
 				if (timedOut) return finish(failure("timeout", `command exceeded ${limits.timeoutMs}ms`, { executable: spec.executable }));
 				if (outputExceeded) return finish(failure("output-limit", `command output exceeded ${limits.maximumOutputBytes} bytes`, { executable: spec.executable }));
 				const exitCode = leaderExitCode ?? (leaderSignal === null ? 1 : 128);
 				const value = { exitCode, stdout: Buffer.concat(stdout).toString("utf8"), stderr: Buffer.concat(stderr).toString("utf8") };
 				return exitCode === 0 ? finish({ ok: true, value }) : finish(failure("process", `command exited with status ${exitCode}`, { executable: spec.executable, exitCode }));
 			});
+		};
+		const onAbort = (): void => {
+			if (settled || cancelled) return;
+			cancelled = true;
+			finishAfterCleanup();
 		};
 		const append = (chunks: Buffer[], chunk: Buffer, stream: "stdout" | "stderr"): void => {
 			if (stream === "stdout") stdoutBytes += chunk.byteLength;
@@ -800,8 +784,10 @@ export async function runBoundedCommand(spec: CommandSpec, limits: { readonly ti
 			leaderSignal = signal;
 			finishAfterCleanup();
 		});
+		abortSignal?.addEventListener("abort", onAbort, { once: true });
+		if (abortSignal?.aborted === true) onAbort();
 		if (spec.stdin !== undefined) child.stdin?.end(spec.stdin, "utf8");
-		const timeout = setTimeout(() => {
+		timeout = setTimeout(() => {
 			if (settled || outputExceeded || cleanup !== null) return;
 			timedOut = true;
 			finishAfterCleanup();

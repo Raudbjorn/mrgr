@@ -208,7 +208,10 @@ and all runtime binaries and rejects a stale/cross-backend identity before any
 process starts.
 
 The operator owns and always stops its server and GPU sampler, including on
-SIGINT/SIGTERM. I/O, output, startup, and evidence size are bounded. It records:
+SIGINT/SIGTERM. A signal atomically aborts the active command: bounded hash and
+request loops observe cancellation, every later spawn and evidence mutation is
+refused, and final process-group cleanup waits for command quiescence. I/O,
+output, startup, and evidence size are bounded. It records:
 
 - operation and health preflight results;
 - the exact prompt ID, triple, arm, message digest, input-token count, and a
@@ -265,8 +268,13 @@ The operator invokes the runner through explicit absolute paths and cleans up
 every owned process group with bounded SIGTERM/SIGKILL escalation.
 
 All source, build, campaign, evidence, and output paths are checked as raw
-absolute paths and again immediately before creation/write/rename. Protected
-system roots and paths containing symbolic-link components are rejected.
+absolute paths and again immediately before creation/write/rename. The same
+shared guard applies when the runner is invoked directly: its records directory,
+JSONL file, one-shot warmup file, and lock are rechecked before every open,
+append, or unlink, with no-follow and exclusive-create flags where available.
+The filesystem root, protected system roots, and paths containing symbolic-link
+components are rejected; a path component replaced between lock acquisition and
+record append is revalidated and fails closed.
 Compatibility requires the exact preflight evidence:
 
 ```bash

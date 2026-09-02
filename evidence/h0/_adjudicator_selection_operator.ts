@@ -9,6 +9,14 @@ import { connect } from "node:net";
 
 import { buildCampaignMessages } from "./adjudicator-selection/prompts.js";
 import { validateDecision } from "./adjudicator-selection/decision.js";
+import {
+	abortOperatorWork,
+	beginOperatorCancellationScope,
+	currentOperatorAbortSignal,
+	operatorWorkIsAborted,
+	prepareOperatorCancellation,
+	waitForOperatorQuiescence,
+} from "./adjudicator-selection/operator-cancellation.js";
 import { aggregateCampaign, stableAggregateJson, type CampaignAggregate } from "./adjudicator-selection/aggregate.js";
 import { evaluateHardGates, HARD_GATE_FAILURE_KINDS, type HardGateFailureKind } from "./adjudicator-selection/gates.js";
 import {
@@ -70,6 +78,14 @@ function usage(message: string): OperatorResult<never> {
 	return { ok: false, error: { kind: "usage", message } };
 }
 
+function cancelled(): OperatorResult<never> | null {
+	return operatorWorkIsAborted() ? { ok: false, error: { kind: "process", message: "operator command was aborted" } } : null;
+}
+
+function assertMutationAllowed(): void {
+	if (operatorWorkIsAborted()) throw new Error("operator command was aborted before filesystem mutation");
+}
+
 function parseArguments(args: readonly string[]): OperatorResult<ParsedArguments> {
 	const command = args[0];
 	if (command === undefined || command.startsWith("--")) return usage("an operator command is required");
@@ -100,10 +116,12 @@ function diag(io: CliIo, level: "INFO" | "ERROR", event: string, fields: Readonl
 }
 
 export async function atomicWriteJson(path: string, value: unknown): Promise<void> {
+	assertMutationAllowed();
 	const serialized = serializeBoundedJson(value, MAX_EVIDENCE_BYTES);
 	if (!serialized.ok) throw new Error(serialized.error.message);
 	const beforeCreate = await validateSafeDestinationPath(path, "evidence output");
 	if (!beforeCreate.ok) throw new Error(beforeCreate.error.message);
+	assertMutationAllowed();
 	await mkdir(dirname(path), { recursive: true, mode: 0o700 });
 	const beforeWrite = await validateSafeDestinationPath(path, "evidence output");
 	if (!beforeWrite.ok) throw new Error(beforeWrite.error.message);
@@ -111,12 +129,17 @@ export async function atomicWriteJson(path: string, value: unknown): Promise<voi
 	try {
 		const safeTemporary = await validateSafeDestinationPath(temporary, "temporary evidence output");
 		if (!safeTemporary.ok) throw new Error(safeTemporary.error.message);
+		assertMutationAllowed();
 		await writeFile(temporary, serialized.value, { mode: 0o600, flag: "wx" });
 		const beforeRename = await validateSafeDestinationPath(path, "evidence output");
 		if (!beforeRename.ok) throw new Error(beforeRename.error.message);
+		assertMutationAllowed();
 		await rename(temporary, path);
 	} catch (error) {
-		try { await unlink(temporary); } catch { /* No temporary file exists. */ }
+		if (!operatorWorkIsAborted()) {
+			const safeCleanup = await validateSafeDestinationPath(temporary, "temporary evidence cleanup");
+			if (safeCleanup.ok && !operatorWorkIsAborted()) try { await unlink(safeCleanup.value); } catch { /* No temporary file exists. */ }
+		}
 		throw error;
 	}
 }
@@ -306,6 +329,8 @@ async function commandVerifyRuntime(parsed: ParsedArguments): Promise<OperatorRe
 }
 
 async function sha256File(path: string, label = "file", maximumBytes = MAX_MODEL_BYTES): Promise<OperatorResult<string>> {
+	const beforeOpen = cancelled();
+	if (beforeOpen !== null) return beforeOpen;
 	let handle: Awaited<ReturnType<typeof open>>;
 	try { handle = await open(path, "r"); } catch (error) { return usage(`could not open ${label}: ${(error as Error).message}`); }
 	try {
@@ -315,6 +340,8 @@ async function sha256File(path: string, label = "file", maximumBytes = MAX_MODEL
 		const buffer = Buffer.alloc(8_388_608);
 		let offset = 0;
 		while (offset < metadata.size) {
+			const beforeRead = cancelled();
+			if (beforeRead !== null) return beforeRead;
 			const next = await handle.read(buffer, 0, Math.min(buffer.length, metadata.size - offset), offset);
 			if (next.bytesRead === 0) return usage(`${label} changed or ended while hashing`);
 			hash.update(buffer.subarray(0, next.bytesRead));
@@ -638,19 +665,26 @@ interface ManagedProcess {
 }
 
 export async function assertEndpointUnoccupied(endpoint: string): Promise<OperatorResult<void>> {
+	const beforeConnect = cancelled();
+	if (beforeConnect !== null) return beforeConnect;
 	let url: URL;
 	try { url = new URL(endpoint); }
 	catch { return usage("server endpoint is not a valid URL"); }
 	if (url.protocol !== "http:" || (url.hostname !== "127.0.0.1" && url.hostname !== "[::1]") || url.port === "") return usage("server endpoint must be an explicit loopback HTTP port");
 	return new Promise((resolveCheck) => {
 		let settled = false;
+		const abortSignal = currentOperatorAbortSignal();
 		const socket = connect({ host: url.hostname === "[::1]" ? "::1" : url.hostname, port: Number(url.port) });
 		const finish = (result: OperatorResult<void>): void => {
 			if (settled) return;
 			settled = true;
+			abortSignal?.removeEventListener("abort", onAbort);
 			socket.destroy();
 			resolveCheck(result);
 		};
+		const onAbort = (): void => finish({ ok: false, error: { kind: "process", message: "operator command was aborted during endpoint check" } });
+		abortSignal?.addEventListener("abort", onAbort, { once: true });
+		if (abortSignal?.aborted === true) onAbort();
 		socket.setTimeout(500);
 		socket.once("connect", () => finish(usage(`server endpoint ${endpoint} is already occupied`)));
 		socket.once("timeout", () => finish({ ok: false, error: { kind: "timeout", message: `endpoint occupancy check exceeded 500ms for ${endpoint}` } }));
@@ -662,6 +696,9 @@ export async function assertEndpointUnoccupied(endpoint: string): Promise<Operat
 }
 
 function startManagedProcess(spec: CommandSpec, maximumOutputBytes: number): OperatorResult<ManagedProcess> {
+	const beforeSpawn = cancelled();
+	if (beforeSpawn !== null) return beforeSpawn;
+	const abortSignal = currentOperatorAbortSignal();
 	let child: ChildProcess;
 	try {
 		child = spawn(spec.executable, [...spec.args], {
@@ -689,10 +726,14 @@ function startManagedProcess(spec: CommandSpec, maximumOutputBytes: number): Ope
 	child.on("error", (error) => { startupError = error; });
 	const stopped = new Promise<Readonly<{ code: number | null; signal: NodeJS.Signals | null }>>((resolveStopped) => {
 		child.on("close", (code, signal) => {
+			abortSignal?.removeEventListener("abort", onAbort);
 			resolveStopped({ code, signal });
 		});
 	});
 	registerOwnedProcessGroup(child.pid, stopped);
+	const onAbort = (): void => { void terminateOwnedProcessGroup(child.pid); };
+	abortSignal?.addEventListener("abort", onAbort, { once: true });
+	if (abortSignal?.aborted === true) onAbort();
 	return {
 		ok: true,
 		value: {
@@ -708,7 +749,12 @@ function startManagedProcess(spec: CommandSpec, maximumOutputBytes: number): Ope
 }
 
 async function fetchJson(url: string, init: RequestInit, timeoutMs: number, maximumBytes = 1_048_576): Promise<OperatorResult<Readonly<{ value: unknown; elapsedMs: number }>>> {
+	const beforeFetch = cancelled();
+	if (beforeFetch !== null) return beforeFetch;
 	const controller = new AbortController();
+	const operatorSignal = currentOperatorAbortSignal();
+	const abortForOperator = (): void => controller.abort();
+	operatorSignal?.addEventListener("abort", abortForOperator, { once: true });
 	const timeout = setTimeout(() => controller.abort(), timeoutMs);
 	const started = performance.now();
 	try {
@@ -740,15 +786,19 @@ async function fetchJson(url: string, init: RequestInit, timeoutMs: number, maxi
 		try { value = JSON.parse(new TextDecoder().decode(bytes)); } catch { return { ok: false, error: { kind: "process", message: `non-JSON response from ${url}` } }; }
 		return { ok: true, value: { value, elapsedMs: performance.now() - started } };
 	} catch (error) {
+		if (operatorSignal?.aborted === true) return { ok: false, error: { kind: "process", message: "operator command was aborted during HTTP request" } };
 		return { ok: false, error: { kind: controller.signal.aborted ? "timeout" : "process", message: controller.signal.aborted ? `HTTP request exceeded ${timeoutMs}ms` : (error as Error).message } };
 	} finally {
 		clearTimeout(timeout);
+		operatorSignal?.removeEventListener("abort", abortForOperator);
 	}
 }
 
 async function waitForHealth(endpoint: string, processHandle: ManagedProcess): Promise<OperatorResult<void>> {
 	const deadline = Date.now() + PREFLIGHT_SERVER_START_TIMEOUT_MS;
 	while (Date.now() < deadline) {
+		const beforeHealth = cancelled();
+		if (beforeHealth !== null) return beforeHealth;
 		const startupError = processHandle.startupError();
 		if (startupError !== null) return { ok: false, error: { kind: "process", message: `could not start server: ${startupError.message}` } };
 		if (processHandle.child.exitCode !== null || processHandle.child.signalCode !== null) return { ok: false, error: { kind: "process", message: "server exited before its health endpoint became ready" } };
@@ -1251,48 +1301,62 @@ async function commandRunStage(parsed: ParsedArguments): Promise<OperatorResult<
 		const command = { executable: runnerBin.value, args: [runnerScript.value, "--manifest", manifestPath, "--pair", pairId.value, "--warmup-evidence", warmupEvidencePath], env: { MRGR_ADJUDICATOR_WARMUP_CAPABILITY: warmupCapability } } satisfies CommandSpec;
 		return await runBoundedCommand(command, { timeoutMs: 86_400_000, maximumOutputBytes: MAX_COMMAND_OUTPUT_BYTES });
 	} finally {
-		try { await unlink(warmupEvidencePath); } catch { /* Runner normally consumes this one-shot record. */ }
+		if (!operatorWorkIsAborted()) {
+			const safeWarmupCleanup = await validateSafeDestinationPath(warmupEvidencePath, "warmup evidence cleanup");
+			if (safeWarmupCleanup.ok && !operatorWorkIsAborted()) try { await unlink(safeWarmupCleanup.value); } catch { /* Runner normally consumes this one-shot record. */ }
+		}
 		try { await server.value.stop(); } catch { /* The primary runner result is preserved. */ }
 	}
 }
 
 export async function main(args: readonly string[], io: CliIo = systemIo): Promise<number> {
-	const parsed = parseArguments(args);
-	if (!parsed.ok) { io.stderr(JSON.stringify(parsed.error)); return 2; }
-	let result: OperatorResult<unknown>;
+	const cancellationScope = beginOperatorCancellationScope();
 	try {
-		if (parsed.value.command === "validate-plan") result = await loadPlanOption(parsed.value);
-		else if (parsed.value.command === "build-runtime") result = await commandBuildRuntime(parsed.value, io);
-		else if (parsed.value.command === "verify-runtime") result = await commandVerifyRuntime(parsed.value);
-		else if (parsed.value.command === "verify-model") result = await commandVerifyModel(parsed.value);
-		else if (parsed.value.command === "preflight") result = await commandPreflight(parsed.value, io);
-		else if (parsed.value.command === "compatibility-gate") result = await commandCompatibilityGate(parsed.value);
-		else if (parsed.value.command === "stage-completion") result = await commandStageCompletion(parsed.value);
-		else if (parsed.value.command === "run-stage") result = await commandRunStage(parsed.value);
-		else result = usage(`unknown operator command: ${parsed.value.command}`);
-	} catch (error) {
-		result = { ok: false, error: { kind: "process", message: `unexpected operator failure: ${(error as Error).message}` } };
+		const parsed = parseArguments(args);
+		if (!parsed.ok) { io.stderr(JSON.stringify(parsed.error)); return 2; }
+		let result: OperatorResult<unknown>;
+		try {
+			if (parsed.value.command === "validate-plan") result = await loadPlanOption(parsed.value);
+			else if (parsed.value.command === "build-runtime") result = await commandBuildRuntime(parsed.value, io);
+			else if (parsed.value.command === "verify-runtime") result = await commandVerifyRuntime(parsed.value);
+			else if (parsed.value.command === "verify-model") result = await commandVerifyModel(parsed.value);
+			else if (parsed.value.command === "preflight") result = await commandPreflight(parsed.value, io);
+			else if (parsed.value.command === "compatibility-gate") result = await commandCompatibilityGate(parsed.value);
+			else if (parsed.value.command === "stage-completion") result = await commandStageCompletion(parsed.value);
+			else if (parsed.value.command === "run-stage") result = await commandRunStage(parsed.value);
+			else result = usage(`unknown operator command: ${parsed.value.command}`);
+		} catch (error) {
+			result = { ok: false, error: { kind: "process", message: `unexpected operator failure: ${(error as Error).message}` } };
+		}
+		const aborted = cancelled();
+		if (aborted !== null) result = aborted;
+		if (!result.ok) {
+			diag(io, "ERROR", "operator-failed", { kind: result.error.kind, message: result.error.message, details: result.error.details });
+			return result.error.kind === "usage" ? 2 : 1;
+		}
+		io.stdout(JSON.stringify(result.value));
+		return 0;
+	} finally {
+		cancellationScope.finish();
 	}
-	if (!result.ok) {
-		diag(io, "ERROR", "operator-failed", { kind: result.error.kind, message: result.error.message, details: result.error.details });
-		return result.error.kind === "usage" ? 2 : 1;
-	}
-	io.stdout(JSON.stringify(result.value));
-	return 0;
 }
 
 export function installOperatorSignalHandlers(io: CliIo = systemIo): () => void {
-	let cleaning = false;
+	prepareOperatorCancellation();
+	let cleanup: Promise<void> | null = null;
 	const handlers = new Map<NodeJS.Signals, () => void>();
 	for (const [signal, exitCode] of [["SIGINT", 130], ["SIGTERM", 143]] as const) {
 		const handler = (): void => {
-			if (cleaning) return;
-			cleaning = true;
+			if (cleanup !== null) return;
 			diag(io, "INFO", "signal-cleanup-start", { signal });
-			terminateOwnedProcessGroups().then(() => {
+			abortOperatorWork(signal);
+			cleanup = (async () => {
+				await terminateOwnedProcessGroups();
+				await waitForOperatorQuiescence();
+				await terminateOwnedProcessGroups();
 				process.exitCode = exitCode;
 				diag(io, "INFO", "signal-cleanup-complete", { signal });
-			});
+			})();
 		};
 		handlers.set(signal, handler);
 		process.on(signal, handler);

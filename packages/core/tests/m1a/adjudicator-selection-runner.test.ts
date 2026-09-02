@@ -1,8 +1,7 @@
 import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import type { Socket } from "node:net";
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdtemp, mkdir, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 
@@ -20,7 +19,7 @@ import * as operatorCliModule from "../../../../evidence/h0/_adjudicator_selecti
 const temporaryDirectories: string[] = [];
 
 async function fixtureDirectory(): Promise<string> {
-	const directory = await mkdtemp(join(tmpdir(), "mrgr-adjudicator-campaign-"));
+	const directory = await mkdtemp("/tmp/mrgr-adjudicator-campaign-");
 	temporaryDirectories.push(directory);
 	return directory;
 }
@@ -144,6 +143,61 @@ afterEach(async () => {
 });
 
 describe("adjudicator selection campaign runner", () => {
+	it("rejects a symlinked records directory before direct-runner lock or record mutation", async () => {
+		const directory = await fixtureDirectory();
+		const { manifestPath } = await writeFixtureManifest(directory, "compatibility");
+		await symlink("/usr", join(directory, "records"));
+
+		const result = await runCampaignPair({ manifestPath, pairId: "challenger" });
+
+		expect(result).toMatchObject({ ok: false, error: { kind: "startup", message: expect.stringMatching(/symbolic|protected/i) } });
+		await expect(readFile("/usr/challenger.jsonl")).rejects.toMatchObject({ code: "ENOENT" });
+		await expect(readFile("/usr/challenger.jsonl.lock")).rejects.toMatchObject({ code: "ENOENT" });
+	});
+
+	it("rejects a record-file symlink inserted after locking and before append", async () => {
+		const directory = await fixtureDirectory();
+		const { manifestPath } = await writeFixtureManifest(directory, "compatibility");
+		const protectedTarget = `/usr/mrgr-adjudicator-must-not-write-${process.pid}`;
+		let replaced = false;
+		const result = await runCampaignPair({
+			manifestPath,
+			pairId: "challenger",
+			fetchImpl: async () => {
+				if (!replaced) {
+					replaced = true;
+					await symlink(protectedTarget, join(directory, "records", "challenger.jsonl"));
+				}
+				return new Response(JSON.stringify({ choices: [{ message: { content: '{"decision":"halt","reason":"fixture"}' } }], usage: { prompt_tokens: 1, completion_tokens: 1 } }), { status: 200 });
+			},
+		});
+
+		expect(result).toMatchObject({ ok: false, error: { kind: "startup", message: expect.stringMatching(/symbolic|protected/i) } });
+		await expect(readFile(protectedTarget)).rejects.toMatchObject({ code: "ENOENT" });
+	});
+
+	it("rejects a records-directory component replaced after locking and before append", async () => {
+		const directory = await fixtureDirectory();
+		const { manifestPath } = await writeFixtureManifest(directory, "compatibility");
+		const recordsDirectory = join(directory, "records");
+		let replaced = false;
+		const result = await runCampaignPair({
+			manifestPath,
+			pairId: "challenger",
+			fetchImpl: async () => {
+				if (!replaced) {
+					replaced = true;
+					await rename(recordsDirectory, `${recordsDirectory}-held`);
+					await symlink("/usr", recordsDirectory);
+				}
+				return new Response(JSON.stringify({ choices: [{ message: { content: '{"decision":"halt","reason":"fixture"}' } }], usage: { prompt_tokens: 1, completion_tokens: 1 } }), { status: 200 });
+			},
+		});
+
+		expect(result).toMatchObject({ ok: false, error: { kind: "startup", message: expect.stringMatching(/symbolic|protected/i) } });
+		await expect(readFile("/usr/challenger.jsonl")).rejects.toMatchObject({ code: "ENOENT" });
+	});
+
 	it("plans the exact deterministic 18-call compatibility workload without contacting the endpoint", async () => {
 		const directory = await fixtureDirectory();
 		const { manifestPath } = await writeFixtureManifest(directory, "compatibility");
