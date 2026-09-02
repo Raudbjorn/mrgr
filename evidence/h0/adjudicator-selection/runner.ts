@@ -374,15 +374,15 @@ function validateExistingRecord(value: unknown, plan: CampaignPlan, call: Planne
 	const decision = value.decision === null ? null : validateDecision(value.decision);
 	if (decision !== null && !decision.ok) return failure("startup", "existing record has invalid decision");
 	if (decision !== null && canonicalJson(value.citations) !== canonicalJson(parseSourceTags(decision.value.reason))) return failure("startup", "existing record citations do not match its decision reason");
+	const fabricated = decision === null ? [] : value.citations.filter((citation) => !buildCampaignMessages(call.triple, call.arm).exposedIds.includes(citation));
 	if (value.failure === null) {
 		if (decision === null || !value.schemaValid || value.answerSourceChannel === null) return failure("startup", "existing record has inconsistent decision schema validity");
+		if (fabricated.length > 0) return failure("startup", "existing record success cites identifiers not exposed to its planned prompt");
 		return { ok: true, value: undefined };
 	}
 	if (!RECORD_FAILURE_KINDS.has(value.failure.kind)) return failure("startup", "existing record has an unsupported runner failure kind");
 	if (value.failure.kind === "fabricated-citation") {
 		if (decision === null || !value.schemaValid || value.answerSourceChannel === null) return failure("startup", "existing record has inconsistent fabricated-citation state");
-		const exposed = buildCampaignMessages(call.triple, call.arm).exposedIds;
-		const fabricated = value.citations.filter((citation) => !exposed.includes(citation));
 		if (fabricated.length === 0 || canonicalJson(fabricated) !== canonicalJson(value.failure.details?.fabricated)) return failure("startup", "existing record fabricated-citation details do not match citations");
 		return { ok: true, value: undefined };
 	}

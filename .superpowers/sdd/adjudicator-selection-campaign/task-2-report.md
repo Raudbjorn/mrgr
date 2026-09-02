@@ -97,3 +97,30 @@ The focused suite covers exact deterministic plans, dry-run, request body/schema
 
 - The Linux `/proc` implementation has not been exercised on a host where `/proc` access is denied; that condition is covered through the injected identity reader and is deliberately fail-closed.
 - No live model, runtime, GPU backend, or real campaign corpus was used. The fixture servers validate runner transport, persisted-record, and lock semantics only.
+
+## Fix round 3: prompt-exposure integrity on resume
+
+### Delivered
+
+- Resume validation now derives the exact planned call's `exposedIds` and rejects a `failure: null` success if any citation parsed from its decision reason was not exposed by that prompt.
+- Fabricated-citation resume validation uses that same unexposed citation list and requires it to be nonempty and exactly equal to `failure.details.fabricated`; parsed-reason citations must still match the persisted citation list.
+- Added regressions for a forged schema-valid success with `[source:not-exposed]` and for altered fabricated-citation details. The pre-existing legitimate fabricated-citation fixture continues to resume successfully.
+
+### RED/GREEN evidence
+
+| Cycle | RED | GREEN |
+|---|---|---|
+| Forged exposed-citation success | The new regression changed a successful row's decision reason and citations to `[source:not-exposed]`; focused Vitest failed because resume returned success. | Resume now returns typed startup failure `existing record success cites identifiers not exposed to its planned prompt`; mismatched fabricated details also reject while legitimate fabricated records resume. |
+
+### Fix-round verification
+
+| Command | Result |
+|---|---|
+| `pnpm --filter @mrgr/core exec vitest run tests/m1a/adjudicator-selection-runner.test.ts` | Pass: 23 tests. |
+| `pnpm typecheck` | Pass. |
+| `pnpm test` | Pass: 30 files, 343 tests. |
+| `git diff --check` | Pass. |
+
+### Not claimed for fix round 3
+
+- Exposure checks validate the frozen planned prompt construction and its recorded citations; no live model or isolated runtime was started.

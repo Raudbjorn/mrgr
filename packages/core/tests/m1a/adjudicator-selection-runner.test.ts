@@ -391,6 +391,44 @@ describe("adjudicator selection campaign runner", () => {
 		}
 	});
 
+	it("rejects a forged successful row that cites an identifier outside its planned prompt", async () => {
+		const directory = await fixtureDirectory();
+		const server = await fixtureServer();
+		try {
+			const { manifestPath } = await writeFixtureManifest(directory, "compatibility", server.endpoint);
+			const first = await runCampaignPair({ manifestPath, pairId: "challenger" });
+			if (!first.ok) throw new Error(first.error.message);
+			const records = (await readFile(first.value.recordPath, "utf8")).trimEnd().split("\n").map((line) => JSON.parse(line));
+			records[0].decision.reason = "[source:not-exposed]";
+			records[0].citations = ["not-exposed"];
+			await writeFile(first.value.recordPath, records.map((record) => JSON.stringify(record)).join("\n") + "\n");
+
+			expect(await runCampaignPair({ manifestPath, pairId: "challenger" })).toMatchObject({ ok: false, error: { kind: "startup", message: "existing record success cites identifiers not exposed to its planned prompt" } });
+		} finally {
+			await server.close();
+		}
+	});
+
+	it("rejects fabricated-citation details that do not equal the unexposed citation set", async () => {
+		const directory = await fixtureDirectory();
+		const server = await fixtureServerResponse({ payload: {
+			choices: [{ message: { reasoning_content: 'analysis {"decision":"keep_ours","reason":"[source:not-exposed]"}' } }],
+			usage: { prompt_tokens: 1, completion_tokens: 1 },
+		} });
+		try {
+			const { manifestPath } = await writeFixtureManifest(directory, "compatibility", server.endpoint);
+			const first = await runCampaignPair({ manifestPath, pairId: "challenger" });
+			if (!first.ok) throw new Error(first.error.message);
+			const records = (await readFile(first.value.recordPath, "utf8")).trimEnd().split("\n").map((line) => JSON.parse(line));
+			records[0].failure.details.fabricated = ["wrong-identifier"];
+			await writeFile(first.value.recordPath, records.map((record) => JSON.stringify(record)).join("\n") + "\n");
+
+			expect(await runCampaignPair({ manifestPath, pairId: "challenger" })).toMatchObject({ ok: false, error: { kind: "startup", message: "existing record fabricated-citation details do not match citations" } });
+		} finally {
+			await server.close();
+		}
+	});
+
 	it("recovers a lock only when its recorded process is provably stale", async () => {
 		const directory = await fixtureDirectory();
 		const server = await fixtureServer();
