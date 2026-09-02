@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, timingSafeEqual } from "node:crypto";
 import { constants, existsSync, openSync, readFileSync, unlinkSync, writeSync, closeSync } from "node:fs";
 import { mkdir, open } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve } from "node:path";
@@ -427,9 +427,10 @@ export function campaignPairIdentityDigest(plan: CampaignPlan): string {
 }
 
 interface WarmupEvidence {
-	readonly formatVersion: 1;
+	readonly formatVersion: 2;
 	readonly kind: "campaign-warmup";
 	readonly campaignPairIdentityDigest: string;
+	readonly capabilitySha256: string;
 	readonly pairId: string;
 	readonly endpoint: string;
 	readonly createdAtUnixMs: number;
@@ -438,12 +439,18 @@ interface WarmupEvidence {
 }
 
 async function consumeWarmupEvidence(path: string, plan: CampaignPlan): Promise<Result<true>> {
+	const capability = process.env.MRGR_ADJUDICATOR_WARMUP_CAPABILITY;
+	delete process.env.MRGR_ADJUDICATOR_WARMUP_CAPABILITY;
+	if (capability === undefined || capability.length < 32 || capability.length > 256) return failure("startup", "a transient operator warmup capability is required");
 	if (!isAbsolute(path)) return failure("startup", "warmup evidence path must be absolute");
 	const bytes = await readBoundedCampaignFile(path, CAMPAIGN_WARMUP_EVIDENCE_MAX_BYTES, "warmup evidence");
 	if (!bytes.ok) return bytes;
 	let value: unknown;
 	try { value = JSON.parse(bytes.value.toString("utf8")); } catch { return failure("startup", "warmup evidence is not valid JSON"); }
-	if (!isRecord(value) || !exactKeys(value, ["formatVersion", "kind", "campaignPairIdentityDigest", "pairId", "endpoint", "createdAtUnixMs", "cold", "warm"]) || value.formatVersion !== 1 || value.kind !== "campaign-warmup" || value.campaignPairIdentityDigest !== campaignPairIdentityDigest(plan) || value.pairId !== plan.pair.pairId || value.endpoint !== plan.pair.endpoint || !Number.isInteger(value.createdAtUnixMs)) return failure("startup", "warmup evidence does not identify the exact current campaign pair");
+	if (!isRecord(value) || !exactKeys(value, ["formatVersion", "kind", "campaignPairIdentityDigest", "capabilitySha256", "pairId", "endpoint", "createdAtUnixMs", "cold", "warm"]) || value.formatVersion !== 2 || value.kind !== "campaign-warmup" || value.campaignPairIdentityDigest !== campaignPairIdentityDigest(plan) || value.pairId !== plan.pair.pairId || value.endpoint !== plan.pair.endpoint || !Number.isInteger(value.createdAtUnixMs) || typeof value.capabilitySha256 !== "string" || !SHA256.test(value.capabilitySha256)) return failure("startup", "warmup evidence does not identify the exact current campaign pair and capability");
+	const suppliedDigest = createHash("sha256").update(capability).digest();
+	const recordedDigest = Buffer.from(value.capabilitySha256, "hex");
+	if (recordedDigest.byteLength !== suppliedDigest.byteLength || !timingSafeEqual(recordedDigest, suppliedDigest)) return failure("startup", "transient warmup capability does not match the operator evidence");
 	const now = Date.now();
 	if (Number(value.createdAtUnixMs) > now + 5_000 || now - Number(value.createdAtUnixMs) > 300_000) return failure("startup", "warmup evidence is stale or future-dated");
 	for (const [label, sample] of [["cold", value.cold], ["warm", value.warm]] as const) {

@@ -15,6 +15,7 @@ import {
 import { buildCampaignMessages } from "../../../../evidence/h0/adjudicator-selection/prompts.js";
 import { main as campaignRunnerMain } from "../../../../evidence/h0/_adjudicator_selection_runner.js";
 import { CAMPAIGN_ARMS, type CampaignCallRecord } from "../../../../evidence/h0/adjudicator-selection/types.js";
+import * as operatorCliModule from "../../../../evidence/h0/_adjudicator_selection_operator.js";
 
 const temporaryDirectories: string[] = [];
 
@@ -338,6 +339,34 @@ describe("adjudicator selection campaign runner", () => {
 		}
 	});
 
+	it("requires the exact prompt id/arm/digest set and a valid response for every stage shape", async () => {
+		const validate = (operatorCliModule as unknown as { validatePromptPreflightEvidence?: (plan: unknown, evidence: unknown) => { ok: boolean } }).validatePromptPreflightEvidence;
+		expect(validate).toBeTypeOf("function");
+		if (validate === undefined) return;
+		for (const stage of ["compatibility", "quality"] as const) {
+			const directory = await fixtureDirectory();
+			const { manifestPath } = await writeFixtureManifest(directory, stage, "http://127.0.0.1:19999");
+			const planned = await planCampaignPair({ manifestPath, pairId: "challenger" });
+			if (!planned.ok) throw new Error(planned.error.message);
+			const calls = Array.from(new Map(planned.value.calls.map((call) => [`${call.tripleId}|${call.arm}`, call])).values());
+			const evidence = calls.map((call) => {
+				const prompt = buildCampaignMessages(call.triple, call.arm);
+				return {
+					promptId: `${call.tripleId}|${call.arm}`,
+					tripleId: call.tripleId,
+					arm: call.arm,
+					promptSha256: sha256(JSON.stringify(prompt.messages)),
+					inputTokens: 100,
+					response: { channel: "content", decision: { decision: "halt", reason: "fixture" }, inputTokens: 100, outputTokens: 7, elapsedMs: 2 },
+				};
+			});
+			expect(validate(planned.value, evidence), stage).toMatchObject({ ok: true });
+			expect(validate(planned.value, evidence.map((entry, index) => index === 1 ? { ...entry, promptId: evidence[0]!.promptId, tripleId: evidence[0]!.tripleId, arm: evidence[0]!.arm, promptSha256: evidence[0]!.promptSha256 } : entry)), `${stage} duplicate`).toMatchObject({ ok: false });
+			expect(validate(planned.value, evidence.map((entry, index) => index === 2 ? { ...entry, promptId: "substituted|hunk-only", tripleId: "substituted" } : entry)), `${stage} substitution`).toMatchObject({ ok: false });
+		if (stage === "quality") expect(validate(planned.value, evidence.map((entry, index) => index === 17 ? { ...entry, response: { ...entry.response, decision: { decision: "not-a-decision", reason: "fixture" } } } : entry))).toMatchObject({ ok: false });
+		}
+	});
+
 	it("labels calls warm only after consuming fresh exact cold/warm operator evidence", async () => {
 		const directory = await fixtureDirectory();
 		const server = await fixtureServer();
@@ -346,10 +375,13 @@ describe("adjudicator selection campaign runner", () => {
 			const planned = await planCampaignPair({ manifestPath, pairId: "challenger" });
 			if (!planned.ok) throw new Error(planned.error.message);
 			const warmupEvidencePath = join(directory, "warmup.json");
+			const replayEvidencePath = join(directory, "warmup-replay.json");
+			const capability = "fixture-transient-capability-not-for-evidence";
 			const evidence = {
-				formatVersion: 1,
+				formatVersion: 2,
 				kind: "campaign-warmup",
 				campaignPairIdentityDigest: campaignPairIdentityDigest(planned.value),
+				capabilitySha256: sha256(capability),
 				pairId: "challenger",
 				endpoint: server.endpoint,
 				createdAtUnixMs: Date.now(),
@@ -357,15 +389,25 @@ describe("adjudicator selection campaign runner", () => {
 				warm: { valid: true, elapsedMs: 5 },
 			};
 			await writeFile(warmupEvidencePath, `${JSON.stringify(evidence)}\n`);
+			await writeFile(replayEvidencePath, `${JSON.stringify(evidence)}\n`);
+			expect(await runCampaignPair({ manifestPath, pairId: "challenger", warmupEvidencePath })).toMatchObject({ ok: false, error: { kind: "startup", message: expect.stringContaining("capability") } });
+			process.env.MRGR_ADJUDICATOR_WARMUP_CAPABILITY = capability;
 			const result = await runCampaignPair({ manifestPath, pairId: "challenger", warmupEvidencePath });
+			delete process.env.MRGR_ADJUDICATOR_WARMUP_CAPABILITY;
 			if (!result.ok) throw new Error(result.error.message);
 			const records = (await readFile(result.value.recordPath, "utf8")).trimEnd().split("\n").map((line) => JSON.parse(line) as CampaignCallRecord);
 			expect(records.every((record) => record.timings.warm === true)).toBe(true);
+			expect(JSON.stringify(evidence)).not.toContain(capability);
+			expect(await readFile(result.value.recordPath, "utf8")).not.toContain(capability);
 			await expect(readFile(warmupEvidencePath)).rejects.toMatchObject({ code: "ENOENT" });
+			expect(await runCampaignPair({ manifestPath, pairId: "challenger", warmupEvidencePath: replayEvidencePath })).toMatchObject({ ok: false, error: { kind: "startup", message: expect.stringContaining("capability") } });
 
 			await writeFile(warmupEvidencePath, `${JSON.stringify({ ...evidence, createdAtUnixMs: Date.now() - 300_001 })}\n`);
+			process.env.MRGR_ADJUDICATOR_WARMUP_CAPABILITY = capability;
 			expect(await runCampaignPair({ manifestPath, pairId: "incumbent", warmupEvidencePath })).toMatchObject({ ok: false, error: { kind: "startup" } });
+			delete process.env.MRGR_ADJUDICATOR_WARMUP_CAPABILITY;
 		} finally {
+			delete process.env.MRGR_ADJUDICATOR_WARMUP_CAPABILITY;
 			await server.close();
 		}
 	});

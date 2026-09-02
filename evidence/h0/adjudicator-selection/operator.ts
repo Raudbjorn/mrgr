@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
-import { open } from "node:fs/promises";
-import { basename, isAbsolute, join, normalize } from "node:path";
+import { readdirSync, readFileSync } from "node:fs";
+import { lstat, open, realpath } from "node:fs/promises";
+import { basename, dirname, isAbsolute, join, normalize, parse, relative, sep } from "node:path";
 
 import { validateDecision } from "./decision.js";
 import { normalizeResponse } from "./response.js";
@@ -147,6 +148,39 @@ export function validateSafeOperatorPath(rawPath: string, label: string): Operat
 	const path = normalize(rawPath);
 	if (PROTECTED_OUTPUT_ROOTS.some((root) => path === root || path.startsWith(`${root}/`))) return failure("usage", `${label} must not be inside a protected system root`);
 	return { ok: true, value: path };
+}
+
+export async function validateSafeDestinationPath(rawPath: string, label: string): Promise<OperatorResult<string>> {
+	const lexical = validateSafeOperatorPath(rawPath, label);
+	if (!lexical.ok) return lexical;
+	const parsed = parse(lexical.value);
+	let existing = lexical.value;
+	while (true) {
+		try {
+			await lstat(existing);
+			break;
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") return failure("usage", `${label} cannot be inspected safely: ${(error as Error).message}`);
+			const parent = dirname(existing);
+			if (parent === existing) return failure("usage", `${label} has no inspectable ancestor`);
+			existing = parent;
+		}
+	}
+	let cursor = parsed.root;
+	const existingRelative = relative(parsed.root, existing);
+	for (const component of existingRelative === "" ? [] : existingRelative.split(sep)) {
+		cursor = join(cursor, component);
+		let metadata: Awaited<ReturnType<typeof lstat>>;
+		try { metadata = await lstat(cursor); }
+		catch (error) { return failure("usage", `${label} component cannot be inspected safely: ${(error as Error).message}`); }
+		if (metadata.isSymbolicLink()) return failure("usage", `${label} must not contain symbolic-link components`);
+	}
+	let resolvedAncestor: string;
+	try { resolvedAncestor = await realpath(existing); }
+	catch (error) { return failure("usage", `${label} ancestor cannot be resolved safely: ${(error as Error).message}`); }
+	const resolvedTarget = normalize(join(resolvedAncestor, relative(existing, lexical.value)));
+	if (PROTECTED_OUTPUT_ROOTS.some((root) => resolvedTarget === root || resolvedTarget.startsWith(`${root}/`))) return failure("usage", `${label} resolves inside a protected system root`);
+	return { ok: true, value: lexical.value };
 }
 
 export function serializeBoundedJson(value: unknown, maximumBytes: number): OperatorResult<Buffer> {
@@ -384,6 +418,15 @@ export function planPairPreflight(plan: OperatorPlan, options: {
 	readonly contextTokens: number;
 	readonly productionPromptDepth: number;
 	readonly cache?: Readonly<{ keyType: string; valueType: string }>;
+	readonly serverConfiguration?: Readonly<{
+		readonly host: string;
+		readonly port: number;
+		readonly contextTokens: number;
+		readonly gpuLayers: number;
+		readonly jinja: boolean;
+		readonly parallelism: number;
+		readonly requestTimeoutSeconds: number;
+	}>;
 }): OperatorResult<PairPreflightPlan> {
 	const validated = validateOperatorPlan(plan);
 	if (!validated.ok) return validated;
@@ -401,13 +444,30 @@ export function planPairPreflight(plan: OperatorPlan, options: {
 	const cache = options.cache ?? { keyType: "q8_0", valueType: "f16" };
 	if (!plan.cacheSequence.some((entry) => entry.keyType === cache.keyType && entry.valueType === cache.valueType)) return failure("usage", "cache types are not a supported campaign phase");
 	const url = new URL(options.endpoint);
+	const serverConfiguration = options.serverConfiguration ?? {
+		host: url.hostname === "[::1]" ? "::1" : url.hostname,
+		port: Number(url.port),
+		contextTokens: options.contextTokens,
+		gpuLayers: 999,
+		jinja: true,
+		parallelism: 1,
+		requestTimeoutSeconds: 90,
+	};
+	const endpointHost = url.hostname === "[::1]" ? "::1" : url.hostname;
+	if (serverConfiguration.host !== endpointHost || serverConfiguration.port !== Number(url.port) || serverConfiguration.contextTokens !== options.contextTokens ||
+		!Number.isInteger(serverConfiguration.gpuLayers) || serverConfiguration.gpuLayers < 0 || serverConfiguration.gpuLayers > 999 || typeof serverConfiguration.jinja !== "boolean" ||
+		!Number.isInteger(serverConfiguration.parallelism) || serverConfiguration.parallelism < 1 || serverConfiguration.parallelism > 64 ||
+		!Number.isInteger(serverConfiguration.requestTimeoutSeconds) || serverConfiguration.requestTimeoutSeconds < 1 || serverConfiguration.requestTimeoutSeconds > 3_600) {
+		return failure("usage", "server configuration must exactly match the endpoint/context and bounded operational fields");
+	}
 	const env = backendEnvironment(row.backend);
-	const common = ["-m", options.modelPath, "-c", String(options.contextTokens), "-ngl", "999", "-ctk", cache.keyType, "-ctv", cache.valueType];
+	const common = ["-m", options.modelPath, "-c", String(serverConfiguration.contextTokens), "-ngl", String(serverConfiguration.gpuLayers), "-ctk", cache.keyType, "-ctv", cache.valueType];
+	const serverArgs = [...common, "--host", serverConfiguration.host, "--port", String(serverConfiguration.port), ...(serverConfiguration.jinja ? ["--jinja"] : []), "--parallel", String(serverConfiguration.parallelism), "--timeout", String(serverConfiguration.requestTimeoutSeconds), "--no-webui"];
 	return {
 		ok: true,
 		value: {
 			operation: { executable: options.cliBinary, args: [...common, "-n", "1", "--seed", "12648431", "-p", "Reply with exactly OK."], env },
-			server: { executable: options.serverBinary, args: [...common, "--host", url.hostname === "[::1]" ? "::1" : url.hostname, "--port", url.port, "--jinja", "--no-webui"], env },
+			server: { executable: options.serverBinary, args: serverArgs, env },
 			tokenDepthEndpoint: new URL("v1/chat/completions/input_tokens", options.endpoint.endsWith("/") ? options.endpoint : `${options.endpoint}/`).href,
 			benchmarks: [
 				{ label: "production-pp", command: benchmarkCommand(options.benchBinary, options.modelPath, env, cache, options.productionPromptDepth, 0, 0) },
@@ -630,26 +690,53 @@ function killProcessTree(pid: number, signal: NodeJS.Signals): void {
 	}
 }
 
-const ownedProcessGroups = new Map<number, Promise<unknown>>();
+const ownedProcessGroups = new Set<number>();
 
-export function registerOwnedProcessGroup(pid: number | undefined, stopped: Promise<unknown>): void {
-	if (pid !== undefined && Number.isInteger(pid) && pid > 0) ownedProcessGroups.set(pid, stopped);
+function processGroupExists(pid: number): boolean {
+	try {
+		process.kill(process.platform === "win32" ? pid : -pid, 0);
+		if (process.platform !== "linux") return true;
+		for (const entry of readdirSync("/proc")) {
+			if (!/^\d+$/.test(entry)) continue;
+			try {
+				const stat = readFileSync(`/proc/${entry}/stat`, "utf8");
+				const suffix = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+				if (Number(suffix[2]) === pid && suffix[0] !== "Z") return true;
+			} catch { /* Processes may exit while /proc is inspected. */ }
+		}
+		return false;
+	} catch (error) {
+		return (error as NodeJS.ErrnoException).code === "EPERM";
+	}
+}
+
+async function waitForProcessGroupExit(pid: number, timeoutMs: number): Promise<boolean> {
+	const deadline = Date.now() + timeoutMs;
+	while (processGroupExists(pid) && Date.now() < deadline) await new Promise<void>((resolveWait) => setTimeout(resolveWait, 20));
+	return !processGroupExists(pid);
+}
+
+export async function terminateOwnedProcessGroup(pid: number | undefined): Promise<void> {
+	if (pid === undefined || !Number.isInteger(pid) || pid < 1) return;
+	if (!processGroupExists(pid)) { ownedProcessGroups.delete(pid); return; }
+	killProcessTree(pid, "SIGTERM");
+	if (!(await waitForProcessGroupExit(pid, 250))) {
+		killProcessTree(pid, "SIGKILL");
+		await waitForProcessGroupExit(pid, 2_000);
+	}
+	if (!processGroupExists(pid)) ownedProcessGroups.delete(pid);
+}
+
+export function registerOwnedProcessGroup(pid: number | undefined, _stopped?: Promise<unknown>): void {
+	if (pid !== undefined && Number.isInteger(pid) && pid > 0) ownedProcessGroups.add(pid);
 }
 
 export function unregisterOwnedProcessGroup(pid: number | undefined): void {
-	if (pid !== undefined) ownedProcessGroups.delete(pid);
+	if (pid !== undefined && !processGroupExists(pid)) ownedProcessGroups.delete(pid);
 }
 
 export async function terminateOwnedProcessGroups(): Promise<void> {
-	const entries = [...ownedProcessGroups.entries()];
-	for (const [pid] of entries) killProcessTree(pid, "SIGTERM");
-	await Promise.race([
-		Promise.allSettled(entries.map(([, stopped]) => stopped)),
-		new Promise<void>((resolveWait) => setTimeout(resolveWait, 2_000)),
-	]);
-	const remaining = entries.filter(([pid]) => ownedProcessGroups.has(pid));
-	for (const [pid] of remaining) killProcessTree(pid, "SIGKILL");
-	await Promise.allSettled(remaining.map(([, stopped]) => stopped));
+	await Promise.allSettled([...ownedProcessGroups].map((pid) => terminateOwnedProcessGroup(pid)));
 }
 
 export async function runBoundedCommand(spec: CommandSpec, limits: { readonly timeoutMs: number; readonly maximumOutputBytes: number }): Promise<OperatorResult<Readonly<{ exitCode: number; stdout: string; stderr: string }>>> {
@@ -659,6 +746,9 @@ export async function runBoundedCommand(spec: CommandSpec, limits: { readonly ti
 		let settled = false;
 		let timedOut = false;
 		let outputExceeded = false;
+		let leaderExitCode: number | null = null;
+		let leaderSignal: NodeJS.Signals | null = null;
+		let cleanup: Promise<void> | null = null;
 		let stdoutBytes = 0;
 		let stderrBytes = 0;
 		const stdout: Buffer[] = [];
@@ -670,43 +760,51 @@ export async function runBoundedCommand(spec: CommandSpec, limits: { readonly ti
 			detached: process.platform !== "win32",
 			shell: false,
 		});
-		const stopped = new Promise<void>((resolveStopped) => child.once("close", () => resolveStopped()));
-		registerOwnedProcessGroup(child.pid, stopped);
+		registerOwnedProcessGroup(child.pid);
 		const finish = (result: OperatorResult<Readonly<{ exitCode: number; stdout: string; stderr: string }>>): void => {
 			if (settled) return;
 			settled = true;
 			clearTimeout(timeout);
-			clearTimeout(escalation);
 			resolveResult(result);
+		};
+		const finishAfterCleanup = (): void => {
+			if (cleanup !== null) return;
+			cleanup = terminateOwnedProcessGroup(child.pid).then(() => {
+				if (timedOut) return finish(failure("timeout", `command exceeded ${limits.timeoutMs}ms`, { executable: spec.executable }));
+				if (outputExceeded) return finish(failure("output-limit", `command output exceeded ${limits.maximumOutputBytes} bytes`, { executable: spec.executable }));
+				const exitCode = leaderExitCode ?? (leaderSignal === null ? 1 : 128);
+				const value = { exitCode, stdout: Buffer.concat(stdout).toString("utf8"), stderr: Buffer.concat(stderr).toString("utf8") };
+				return exitCode === 0 ? finish({ ok: true, value }) : finish(failure("process", `command exited with status ${exitCode}`, { executable: spec.executable, exitCode }));
+			});
 		};
 		const append = (chunks: Buffer[], chunk: Buffer, stream: "stdout" | "stderr"): void => {
 			if (stream === "stdout") stdoutBytes += chunk.byteLength;
 			else stderrBytes += chunk.byteLength;
 			if (stdoutBytes + stderrBytes > limits.maximumOutputBytes) {
-				outputExceeded = true;
-				killProcessTree(child.pid ?? 0, "SIGTERM");
+				if (!outputExceeded) {
+					outputExceeded = true;
+					finishAfterCleanup();
+				}
 				return;
 			}
 			chunks.push(chunk);
 		};
 		child.stdout?.on("data", (chunk: Buffer) => append(stdout, Buffer.from(chunk), "stdout"));
 		child.stderr?.on("data", (chunk: Buffer) => append(stderr, Buffer.from(chunk), "stderr"));
-		child.on("error", (error) => { unregisterOwnedProcessGroup(child.pid); finish(failure("process", `could not start ${spec.executable}: ${error.message}`)); });
-		child.on("close", (code, signal) => {
+		child.on("error", (error) => {
 			unregisterOwnedProcessGroup(child.pid);
-			if (timedOut) return finish(failure("timeout", `command exceeded ${limits.timeoutMs}ms`, { executable: spec.executable }));
-			if (outputExceeded) return finish(failure("output-limit", `command output exceeded ${limits.maximumOutputBytes} bytes`, { executable: spec.executable }));
-			const exitCode = code ?? (signal === null ? 1 : 128);
-			const value = { exitCode, stdout: Buffer.concat(stdout).toString("utf8"), stderr: Buffer.concat(stderr).toString("utf8") };
-			return exitCode === 0 ? finish({ ok: true, value }) : finish(failure("process", `command exited with status ${exitCode}`, { executable: spec.executable, exitCode }));
+			finish(failure("process", `could not start ${spec.executable}: ${error.message}`));
+		});
+		child.on("exit", (code, signal) => {
+			leaderExitCode = code;
+			leaderSignal = signal;
+			finishAfterCleanup();
 		});
 		if (spec.stdin !== undefined) child.stdin?.end(spec.stdin, "utf8");
 		const timeout = setTimeout(() => {
+			if (settled || outputExceeded || cleanup !== null) return;
 			timedOut = true;
-			killProcessTree(child.pid ?? 0, "SIGTERM");
+			finishAfterCleanup();
 		}, limits.timeoutMs);
-		const escalation = setTimeout(() => {
-			if (timedOut || outputExceeded) killProcessTree(child.pid ?? 0, "SIGKILL");
-		}, limits.timeoutMs + 250);
 	});
 }

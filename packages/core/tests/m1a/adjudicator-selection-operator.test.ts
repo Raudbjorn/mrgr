@@ -1,5 +1,6 @@
-import { chmod, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { copyFile, chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -21,6 +22,7 @@ import {
 } from "../../../../evidence/h0/adjudicator-selection/operator.js";
 import { validateCampaignManifest } from "../../../../evidence/h0/adjudicator-selection/runner.js";
 import { atomicWriteJson, main as operatorMain, validateBoundExecutionIdentity } from "../../../../evidence/h0/_adjudicator_selection_operator.js";
+import * as operatorCliModule from "../../../../evidence/h0/_adjudicator_selection_operator.js";
 
 const REPO_ROOT = resolve(import.meta.dirname, "../../../..");
 const PLAN_PATH = join(REPO_ROOT, "evidence/h0/adjudicator-selection/campaign-plan.json");
@@ -40,6 +42,15 @@ function canonicalJson(value: unknown): string {
 
 function digest(value: Uint8Array | string): string {
 	return createHash("sha256").update(value).digest("hex");
+}
+
+async function processIsRunning(pid: number): Promise<boolean> {
+	try {
+		const processStat = await readFile(`/proc/${pid}/stat`, "utf8");
+		return processStat.slice(processStat.lastIndexOf(")") + 2).split(" ")[0] !== "Z";
+	} catch {
+		return false;
+	}
 }
 
 afterEach(async () => {
@@ -264,6 +275,21 @@ describe("adjudicator operator workflow", () => {
 		})).toMatchObject({ ok: false });
 	});
 
+	it("constructs server argv from every strict operational configuration field", async () => {
+		const loaded = await loadOperatorPlan(PLAN_PATH);
+		if (!loaded.ok) throw new Error(loaded.error.message);
+		const result = planPairPreflight(loaded.value, {
+			pairId: "gemma-4-12b-sycl", modelPath: "/tmp/gemma.gguf", cliBinary: "/tmp/llama-cli", serverBinary: "/tmp/llama-server", benchBinary: "/tmp/llama-bench", endpoint: "http://127.0.0.1:18085", contextTokens: 16_384, productionPromptDepth: 1_024,
+			serverConfiguration: { host: "127.0.0.1", port: 18085, contextTokens: 16_384, gpuLayers: 7, jinja: true, parallelism: 2, requestTimeoutSeconds: 91 },
+		});
+		if (!result.ok) throw new Error(result.error.message);
+		expect(result.value.server.args).toEqual(expect.arrayContaining(["-c", "16384", "-ngl", "7", "--host", "127.0.0.1", "--port", "18085", "--jinja", "--parallel", "2", "--timeout", "91"]));
+		expect(planPairPreflight(loaded.value, {
+			pairId: "gemma-4-12b-sycl", modelPath: "/tmp/gemma.gguf", cliBinary: "/tmp/llama-cli", serverBinary: "/tmp/llama-server", benchBinary: "/tmp/llama-bench", endpoint: "http://127.0.0.1:18085", contextTokens: 16_384, productionPromptDepth: 1_024,
+			serverConfiguration: { host: "127.0.0.1", port: 18086, contextTokens: 16_384, gpuLayers: 7, jinja: true, parallelism: 2, requestTimeoutSeconds: 91 },
+		})).toMatchObject({ ok: false });
+	});
+
 	it("emits argv-only, nonprivileged build and preflight commands", async () => {
 		const loaded = await loadOperatorPlan(PLAN_PATH);
 		if (!loaded.ok) throw new Error(loaded.error.message);
@@ -335,35 +361,83 @@ describe("adjudicator operator workflow", () => {
 	it("rehashes and binds the exact backend, five binaries, build flags, GGUF, and manifest metadata", async () => {
 		const loaded = await loadOperatorPlan(PLAN_PATH);
 		if (!loaded.ok) throw new Error(loaded.error.message);
-		const directory = await mkdtemp(join(tmpdir(), "bound execution identity "));
+		const directory = await mkdtemp("/tmp/bound execution identity ");
 		temporaryDirectories.push(directory);
+		const sourceRepository = join(directory, "pinned source");
+		for (const command of [
+			{ executable: "git", args: ["clone", "--shared", "/mnt/mrgr/llama-cpp-sycl-turbo/Raudbjorn-fork", sourceRepository] },
+			{ executable: "git", args: ["-C", sourceRepository, "remote", "set-url", "origin", PINNED_REPOSITORY] },
+			{ executable: "git", args: ["-C", sourceRepository, "checkout", "--detach", PINNED_COMMIT] },
+		]) {
+			const prepared = await runBoundedCommand(command, { timeoutMs: 30_000, maximumOutputBytes: 4_194_304 });
+			if (!prepared.ok) throw new Error(prepared.error.message);
+		}
+		const buildDirectory = join(directory, "sycl-release-ca41ef399ad7");
+		const binaryDirectory = join(buildDirectory, "bin");
+		await mkdir(binaryDirectory, { recursive: true });
+		const librarySource = join(directory, "sycl.c");
+		const mainSource = join(directory, "main.c");
+		const libraryPath = join(directory, "libsycl.so");
+		const compiledBinary = join(directory, "fixture-llama");
+		await writeFile(librarySource, "void sycl_fixture(void) {}\n");
+		await writeFile(mainSource, '#include <stdio.h>\nvoid sycl_fixture(void); int main(void) { sycl_fixture(); puts("llama fixture ca41ef39"); return 0; }\n');
+		for (const command of [
+			{ executable: "cc", args: ["-shared", "-fPIC", librarySource, "-o", libraryPath] },
+			{ executable: "cc", args: [mainSource, "-L", directory, "-Wl,--no-as-needed", "-lsycl", "-Wl,--disable-new-dtags", `-Wl,-rpath,${directory}`, "-o", compiledBinary] },
+		]) {
+			const compiled = await runBoundedCommand(command, { timeoutMs: 10_000, maximumOutputBytes: 1_048_576 });
+			if (!compiled.ok) throw new Error(compiled.error.message);
+		}
 		const binaryNames = ["llama-server", "llama-cli", "llama-bench", "llama-tokenize", "llama-gguf"] as const;
 		const binaryRecords: Record<string, { path: string; sha256: string }> = {};
 		for (const name of binaryNames) {
-			const path = join(directory, name);
-			const contents = Buffer.from(`fixture-${name}`);
-			await writeFile(path, contents);
+			const path = join(binaryDirectory, name);
+			await copyFile(compiledBinary, path);
 			await chmod(path, 0o700);
-			binaryRecords[name] = { path, sha256: digest(contents) };
+			binaryRecords[name] = { path, sha256: digest(await readFile(path)) };
+		}
+		const cmakeCache = "CMAKE_BUILD_TYPE:STRING=Release\nCMAKE_C_COMPILER:FILEPATH=/opt/intel/oneapi/compiler/latest/bin/icx\nCMAKE_CXX_COMPILER:FILEPATH=/opt/intel/oneapi/compiler/latest/bin/icpx\nCMAKE_C_COMPILER_LAUNCHER:STRING=\nCMAKE_CXX_COMPILER_LAUNCHER:STRING=\nGGML_SYCL_DEVICE_ARCH:STRING=acm-g10\nGGML_SYCL:BOOL=ON\nGGML_VULKAN:BOOL=OFF\nGGML_OPENVINO:BOOL=OFF\n";
+		const cmakeCachePath = join(buildDirectory, "CMakeCache.txt");
+		const buildMetadataPath = join(buildDirectory, "build-metadata.json");
+		const buildMetadata = { source_sha: PINNED_COMMIT, build_mode: "default", sycl_device_arch: "acm-g10" };
+		await writeFile(cmakeCachePath, cmakeCache);
+		await writeFile(buildMetadataPath, `${JSON.stringify(buildMetadata)}\n`);
+		const linkedLibraries: string[] = [];
+		for (const name of binaryNames) {
+			const binary = binaryRecords[name]!.path;
+			const linked = await runBoundedCommand({ executable: "ldd", args: [binary] }, { timeoutMs: 10_000, maximumOutputBytes: 1_048_576 });
+			if (!linked.ok) throw new Error(linked.error.message);
+			linkedLibraries.push(`${binary}\n${linked.value.stdout}${linked.value.stderr}`);
 		}
 		const runtimeBody = {
 			formatVersion: 2,
 			kind: "runtime-build",
 			runtime: { repository: PINNED_REPOSITORY, commit: PINNED_COMMIT, dirty: false },
+			sourceRepository,
 			backend: "sycl",
-			buildDirectory: directory,
-			cmakeCacheSha256: "c".repeat(64),
+			buildDirectory,
+			cmakeCachePath,
+			buildMetadataPath,
+			cmakeCacheSha256: digest(cmakeCache),
 			buildConfiguration: { buildType: "Release", enabledBackends: { sycl: true, vulkan: false, openvino: false }, cCompiler: "/opt/intel/oneapi/compiler/latest/bin/icx", cxxCompiler: "/opt/intel/oneapi/compiler/latest/bin/icpx", syclDeviceArch: "acm-g10" },
-			buildMetadata: { source_sha: PINNED_COMMIT, build_mode: "default", sycl_device_arch: "acm-g10" },
+			buildMetadata,
 			binaries: binaryRecords,
-			serverVersion: "llama-server ca41ef39",
-			linkedLibraries: binaryNames.map((name) => `${name}\nlibsycl.so => /opt/intel/oneapi/lib/libsycl.so`),
+			serverVersion: "llama fixture ca41ef39\n",
+			linkedLibraries,
 		};
 		const runtimeRecord = { ...runtimeBody, identityDigest: digest(canonicalJson(runtimeBody)) };
 		const runtimeEvidencePath = join(directory, "runtime.json");
 		await writeFile(runtimeEvidencePath, `${JSON.stringify(runtimeRecord)}\n`);
 		const modelPath = join(directory, "gemma.gguf");
-		const modelContents = Buffer.from("fixture model bytes");
+		const ggufChunks: Buffer[] = [Buffer.from("GGUF")];
+		const ggufU32 = (value: number): void => { const bytes = Buffer.alloc(4); bytes.writeUInt32LE(value); ggufChunks.push(bytes); };
+		const ggufU64 = (value: number): void => { const bytes = Buffer.alloc(8); bytes.writeBigUInt64LE(BigInt(value)); ggufChunks.push(bytes); };
+		const ggufString = (value: string): void => { const bytes = Buffer.from(value); ggufU64(bytes.length); ggufChunks.push(bytes); };
+		ggufU32(3); ggufU64(0); ggufU64(3);
+		ggufString("general.name"); ggufU32(8); ggufString("bartowski/gemma-4-12B-it");
+		ggufString("general.architecture"); ggufU32(8); ggufString("gemma4");
+		ggufString("general.file_type"); ggufU32(4); ggufU32(15);
+		const modelContents = Buffer.concat(ggufChunks);
 		await writeFile(modelPath, modelContents);
 		const ggufMetadata = { version: 3, generalName: "bartowski/gemma-4-12B-it", architecture: "gemma4", fileType: 15 };
 		const modelBody = { formatVersion: 2, kind: "model", candidateId: "gemma-4-12b", modelPath, sha256: digest(modelContents), ggufQuant: "Q4_K_M", ggufMetadata, ggufChecker: { executable: binaryRecords["llama-gguf"]!.path, sha256: binaryRecords["llama-gguf"]!.sha256, stdout: "ok", stderr: "" } };
@@ -383,12 +457,28 @@ describe("adjudicator operator workflow", () => {
 			},
 		} as const;
 		const options = { rowCandidateId: "gemma-4-12b", runtimeEvidencePath, modelEvidencePath, serverBinary: pair.serverConfiguration.binary, cliBinary: pair.serverConfiguration.cliBinary, benchBinary: pair.serverConfiguration.benchBinary, modelPath };
-		expect(await validateBoundExecutionIdentity(loaded.value, pair, options)).toMatchObject({ ok: true });
+		const initialIdentity = await validateBoundExecutionIdentity(loaded.value, pair, options);
+		if (!initialIdentity.ok) throw new Error(initialIdentity.error.message);
+		expect(initialIdentity).toMatchObject({ ok: true });
+		const dirtySourceMarker = join(sourceRepository, "untracked-authorization-marker");
+		await writeFile(dirtySourceMarker, "dirty\n");
+		expect(await validateBoundExecutionIdentity(loaded.value, pair, options)).toMatchObject({ ok: false });
+		await rm(dirtySourceMarker, { force: true });
+		await writeFile(cmakeCachePath, `${cmakeCache}GGML_SYCL:BOOL=OFF\n`);
+		expect(await validateBoundExecutionIdentity(loaded.value, pair, options)).toMatchObject({ ok: false });
+		await writeFile(cmakeCachePath, cmakeCache);
+		await writeFile(buildMetadataPath, `${JSON.stringify({ ...buildMetadata, source_sha: "0".repeat(40) })}\n`);
+		expect(await validateBoundExecutionIdentity(loaded.value, pair, options)).toMatchObject({ ok: false });
+		await writeFile(buildMetadataPath, `${JSON.stringify(buildMetadata)}\n`);
 		expect(await validateBoundExecutionIdentity(loaded.value, { ...pair, runtime: { ...pair.runtime, backend: "vulkan" } }, options)).toMatchObject({ ok: false });
 		expect(await validateBoundExecutionIdentity(loaded.value, pair, { ...options, serverBinary: pair.serverConfiguration.cliBinary })).toMatchObject({ ok: false });
 		expect(await validateBoundExecutionIdentity(loaded.value, { ...pair, serverConfiguration: { ...pair.serverConfiguration, binarySha256: "0".repeat(64) } }, options)).toMatchObject({ ok: false });
 		expect(await validateBoundExecutionIdentity(loaded.value, { ...pair, model: { ...pair.model, ggufMetadata: { ...pair.model.ggufMetadata, architecture: "wrong" } } }, options)).toMatchObject({ ok: false });
-	});
+		const fabricatedRuntimeBody = { ...runtimeBody, linkedLibraries: runtimeBody.linkedLibraries.map((entry) => `${entry}\nlibfabricated.so => /tmp/libfabricated.so`) };
+		const fabricatedRuntimeRecord = { ...fabricatedRuntimeBody, identityDigest: digest(canonicalJson(fabricatedRuntimeBody)) };
+		await writeFile(runtimeEvidencePath, `${JSON.stringify(fabricatedRuntimeRecord)}\n`);
+		expect(await validateBoundExecutionIdentity(loaded.value, { ...pair, runtime: { ...pair.runtime, build: fabricatedRuntimeRecord.identityDigest }, serverConfiguration: { ...pair.serverConfiguration, runtimeEvidenceDigest: fabricatedRuntimeRecord.identityDigest } }, options)).toMatchObject({ ok: false });
+	}, 20_000);
 
 	it("reads the bounded GGUF header values used for exact model identity", async () => {
 		const directory = await mkdtemp(join(tmpdir(), "gguf metadata with spaces "));
@@ -450,11 +540,40 @@ describe("adjudicator operator workflow", () => {
 		expect(errors.join("\n")).toMatch(/absolute path|protected system root|--icx/);
 	});
 
+	it("rejects a symlinked destination whose resolved ancestor enters a protected root", async () => {
+		const directory = await mkdtemp(join(tmpdir(), "operator symlink guard "));
+		temporaryDirectories.push(directory);
+		const link = join(directory, "system-link");
+		await symlink("/usr", link);
+		const destination = join(link, `must-not-write-${process.pid}.json`);
+		const validate = (operatorModule as unknown as { validateSafeDestinationPath?: (path: string, label: string) => Promise<{ ok: boolean }> }).validateSafeDestinationPath;
+		expect(validate).toBeTypeOf("function");
+		if (validate === undefined) return;
+		expect(await validate(destination, "evidence output")).toMatchObject({ ok: false });
+		await expect(atomicWriteJson(destination, { forbidden: true })).rejects.toThrow(/symlink|protected/i);
+		await expect(readFile(`/usr/must-not-write-${process.pid}.json`)).rejects.toMatchObject({ code: "ENOENT" });
+	});
+
+	it("rejects an already occupied endpoint before an owned server can start", async () => {
+		const listener = createServer((_request, response) => { response.writeHead(200, { "content-type": "application/json" }); response.end('{"status":"ok"}'); });
+		await new Promise<void>((resolveListen) => listener.listen(0, "127.0.0.1", resolveListen));
+		try {
+			const address = listener.address();
+			if (address === null || typeof address === "string") throw new Error("fixture listener has no TCP port");
+			const check = (operatorCliModule as unknown as { assertEndpointUnoccupied?: (endpoint: string) => Promise<{ ok: boolean }> }).assertEndpointUnoccupied;
+			expect(check).toBeTypeOf("function");
+			if (check === undefined) return;
+			expect(await check(`http://127.0.0.1:${address.port}`)).toMatchObject({ ok: false });
+		} finally {
+			await new Promise<void>((resolveClose) => listener.close(() => resolveClose()));
+		}
+	});
+
 	it("terminates an owned process group and awaits descendant cleanup", async () => {
 		const directory = await mkdtemp(join(tmpdir(), "operator cleanup "));
 		temporaryDirectories.push(directory);
 		const descendantPidPath = join(directory, "descendant.pid");
-		const script = `const {spawn}=require("node:child_process");const fs=require("node:fs");const child=spawn(process.execPath,["-e","setInterval(()=>{},1000)"],{stdio:"ignore"});fs.writeFileSync(process.argv[1],String(child.pid));setInterval(()=>{},1000);`;
+		const script = `const {spawn}=require("node:child_process");const fs=require("node:fs");const child=spawn(process.execPath,["-e","process.on('SIGTERM',()=>{});setInterval(()=>{},1000)"],{stdio:"ignore"});fs.writeFileSync(process.argv[1],String(child.pid));setInterval(()=>{},1000);`;
 		const running = runBoundedCommand({ executable: process.execPath, args: ["-e", script, descendantPidPath] }, { timeoutMs: 10_000, maximumOutputBytes: 1_024 });
 		for (let attempt = 0; attempt < 50; attempt += 1) {
 			try { await readFile(descendantPidPath); break; } catch { await new Promise<void>((resolveWait) => setTimeout(resolveWait, 10)); }
@@ -462,12 +581,35 @@ describe("adjudicator operator workflow", () => {
 		const descendantPid = Number(await readFile(descendantPidPath, "utf8"));
 		await terminateOwnedProcessGroups();
 		expect(await running).toMatchObject({ ok: false, error: { kind: "process" } });
-		let alive = true;
-		for (let attempt = 0; attempt < 50 && alive; attempt += 1) {
-			try { process.kill(descendantPid, 0); await new Promise<void>((resolveWait) => setTimeout(resolveWait, 10)); } catch { alive = false; }
-		}
+		let alive = await processIsRunning(descendantPid);
+		for (let attempt = 0; attempt < 50 && alive; attempt += 1) { await new Promise<void>((resolveWait) => setTimeout(resolveWait, 10)); alive = await processIsRunning(descendantPid); }
+		if (alive) { try { process.kill(descendantPid, "SIGKILL"); } catch { /* Already gone. */ } }
 		expect(alive).toBe(false);
 		const source = await readFile(OPERATOR_PATH, "utf8");
 		expect(source).toMatch(/\[\["SIGINT", 130\], \["SIGTERM", 143\]\]/);
+	});
+
+	it("cleans an early-exit leader's stubborn descendant before returning", async () => {
+		const directory = await mkdtemp(join(tmpdir(), "operator early leader "));
+		temporaryDirectories.push(directory);
+		const pidPath = join(directory, "descendant.pid");
+		const script = `const {spawn}=require("node:child_process");const fs=require("node:fs");const child=spawn(process.execPath,["-e","process.on('SIGTERM',()=>{});setInterval(()=>{},1000)"],{stdio:["ignore","inherit","inherit"]});fs.writeFileSync(process.argv[1],String(child.pid));child.unref();`;
+		const started = performance.now();
+		const result = await runBoundedCommand({ executable: process.execPath, args: ["-e", script, pidPath] }, { timeoutMs: 2_000, maximumOutputBytes: 1_024 });
+		const elapsedMs = performance.now() - started;
+		const pid = Number(await readFile(pidPath, "utf8"));
+		const alive = await processIsRunning(pid);
+		if (alive) { try { process.kill(pid, "SIGKILL"); } catch { /* Already gone. */ } }
+		expect(result).toMatchObject({ ok: true });
+		expect(elapsedMs).toBeLessThan(1_000);
+		expect(alive).toBe(false);
+	});
+
+	it("escalates output-overflow cleanup without waiting for the command timeout", async () => {
+		const started = performance.now();
+		const result = await runBoundedCommand({ executable: process.execPath, args: ["-e", `process.on("SIGTERM",()=>{});process.stdout.write("x".repeat(100000));setInterval(()=>{},1000);`] }, { timeoutMs: 2_000, maximumOutputBytes: 1_024 });
+		const elapsedMs = performance.now() - started;
+		expect(result).toMatchObject({ ok: false, error: { kind: "output-limit" } });
+		expect(elapsedMs).toBeLessThan(1_000);
 	});
 });

@@ -78,6 +78,7 @@ interface FixtureOptions {
 	readonly decision?: (stage: "compatibility" | "quality", pairId: string, ordinal: number) => "keep_ours" | "keep_theirs" | "compose" | "halt";
 	readonly latencyMs?: (stage: "compatibility" | "quality", pairId: string, ordinal: number) => number;
 	readonly allWarm?: boolean;
+	readonly coldRecord?: Readonly<{ stage: "compatibility" | "quality"; pairId: string; ordinal: number }>;
 }
 
 async function writeCampaignFixture(options: FixtureOptions = {}): Promise<{
@@ -133,7 +134,7 @@ async function writeCampaignFixture(options: FixtureOptions = {}): Promise<{
 					repeat: call.repeat,
 					temperature: call.temperature,
 					seed: call.seed,
-					timings: { totalMs: options.latencyMs?.(stage, pairId, ordinal) ?? (pairId === "challenger-b" ? 10 : 20), warm: options.allWarm === true || ordinal !== 0 },
+					timings: { totalMs: options.latencyMs?.(stage, pairId, ordinal) ?? (pairId === "challenger-b" ? 10 : 20), warm: options.allWarm !== false && !(options.coldRecord?.stage === stage && options.coldRecord.pairId === pairId && options.coldRecord.ordinal === ordinal) },
 					tokens: { input: 100, output: 10 },
 					decision: { decision: decisionKind, reason: "fixture" },
 					citations: [],
@@ -155,6 +156,14 @@ afterEach(async () => {
 });
 
 describe("adjudicator-selection campaign aggregation", () => {
+	it("rejects mixed cold/warm record sets in both compatibility and quality", async () => {
+		for (const stage of ["compatibility", "quality"] as const) {
+			const fixture = await writeCampaignFixture({ coldRecord: { stage, pairId: "challenger-a", ordinal: 7 } });
+			const result = await aggregateCampaign({ campaignRoot: fixture.root });
+			expect(result, stage).toMatchObject({ ok: false, error: { kind: "startup", message: expect.stringContaining(`${stage}/challenger-a`) } });
+		}
+	});
+
 	it("preserves the two production-template OpenVINO skips in stable JSON and Markdown", async () => {
 		const templatePath = fileURLToPath(new URL("../../../../evidence/h0/adjudicator-selection/manifest.compatibility.template.json", import.meta.url));
 		const template = JSON.parse(await readFile(templatePath, "utf8")) as CampaignManifest;
@@ -373,7 +382,7 @@ describe("adjudicator-selection campaign aggregation", () => {
 		expect(result.value.pairs.find((pair) => pair.pairId === "challenger-b")?.quality).toMatchObject({
 			status: "measured",
 			overall: { calls: 270, correct: 270, wrong: 0, halt: 0 },
-			warmLatencyMs: { count: 269, p50: 10, p95: 10 },
+			warmLatencyMs: { count: 270, p50: 10, p95: 10 },
 		});
 		expect(result.value.pairs.find((pair) => pair.pairId === "challenger-b")?.serverConfiguration).toEqual({ contextSize: 8192, parallel: 1 });
 		const comparison = result.value.comparisons.find((value) => value.challengerPairId === "challenger-a");

@@ -112,7 +112,13 @@ done
 ```
 
 The verification fails on unresolved libraries, missing backend libraries, or
-linkage to another campaign backend.
+linkage to another campaign backend. The runtime record also binds the source
+checkout path, generated `CMakeCache.txt` and `build-metadata.json` paths, and
+all five binary paths/hashes. Every later authorization reruns the clean
+origin/HEAD check, hashes those artifacts and the model, runs `--version` and
+`ldd` again, reparses GGUF metadata, and reruns the exact hashed `llama-gguf`.
+Copied claim strings therefore cannot authorize a changed checkout, cache,
+binary, linked backend, or model.
 
 ## Models and manifest materialization
 
@@ -205,8 +211,9 @@ The operator owns and always stops its server and GPU sampler, including on
 SIGINT/SIGTERM. I/O, output, startup, and evidence size are bounded. It records:
 
 - operation and health preflight results;
-- input-token counts from the actual server for every distinct production
-  prompt, and the maximum production depth;
+- the exact prompt ID, triple, arm, message digest, input-token count, and a
+  schema-valid server decision response for every distinct production prompt,
+  plus the maximum production depth;
 - one cold and three warm request latencies;
 - server `VmRSS` and `VmHWM` after those requests;
 - parsed numeric GPU/VRAM and RAM samples;
@@ -216,7 +223,10 @@ SIGINT/SIGTERM. I/O, output, startup, and evidence size are bounded. It records:
 Copy each emitted path into the pair's
 `serverConfiguration.preflightEvidenceByStage` before running that stage. Keep
 both stage paths in both primary manifests so cross-stage identity remains
-stable.
+stable. Materialize every strict server field: `host`, `port`, `contextTokens`,
+`gpuLayers`, `jinja`, `parallelism`, and `requestTimeoutSeconds`. The operator
+constructs argv solely from those values and records the canonical command;
+run authorization rejects any config/argv mismatch, including cache types.
 
 ## Gated campaign sequence
 
@@ -242,12 +252,21 @@ pair hard-gate evidence --pass--> q8_0/f16 full quality
 ```
 
 `run-stage` revalidates and rehashes the bound runtime/model records, starts the
-exact manifest server itself, waits for health, and sends one schema-valid cold
-request followed by one schema-valid warm request. It then gives the runner a
-fresh one-shot warmup identity record. The runner consumes that record before
-it may set `timings.warm: true`; direct/unwarmed runner calls stay cold and
-cannot pass an operator gate. The operator invokes the runner through explicit
-absolute paths and cleans up every owned process group.
+exact manifest server itself only after proving its loopback port is
+unoccupied, waits for health while the owned child remains alive, and sends one
+schema-valid cold request followed by one schema-valid warm request. Only then
+does it generate a cryptographically random one-shot capability. Persisted
+warmup evidence contains the capability digest, never the capability; the
+capability is passed transiently in the spawned runner environment, deleted by
+the runner before work, and the evidence file is consumed. Public evidence,
+direct calls, and copied/replayed evidence cannot set `timings.warm: true`.
+Task 3 rejects an entire compatibility or quality pair if any record is cold.
+The operator invokes the runner through explicit absolute paths and cleans up
+every owned process group with bounded SIGTERM/SIGKILL escalation.
+
+All source, build, campaign, evidence, and output paths are checked as raw
+absolute paths and again immediately before creation/write/rename. Protected
+system roots and paths containing symbolic-link components are rejected.
 Compatibility requires the exact preflight evidence:
 
 ```bash

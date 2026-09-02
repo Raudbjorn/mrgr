@@ -1,12 +1,14 @@
 #!/usr/bin/env tsx
 import { spawn, type ChildProcess } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { constants } from "node:fs";
 import { access, mkdir, open, readFile, realpath, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative } from "node:path";
 import { pathToFileURL } from "node:url";
+import { connect } from "node:net";
 
 import { buildCampaignMessages } from "./adjudicator-selection/prompts.js";
+import { validateDecision } from "./adjudicator-selection/decision.js";
 import { aggregateCampaign, stableAggregateJson, type CampaignAggregate } from "./adjudicator-selection/aggregate.js";
 import { evaluateHardGates, HARD_GATE_FAILURE_KINDS, type HardGateFailureKind } from "./adjudicator-selection/gates.js";
 import {
@@ -21,13 +23,14 @@ import {
 	runBoundedCommand,
 	serializeBoundedJson,
 	validateServerDecisionResponse,
-	validateSafeOperatorPath,
 	validateModelEvidence,
 	validateManifestMatrix,
 	validateRuntimeBuildEvidence,
 	validateSourceCheckoutEvidence,
 	terminateOwnedProcessGroups,
+	terminateOwnedProcessGroup,
 	unregisterOwnedProcessGroup,
+	validateSafeDestinationPath,
 	type BuildBackend,
 	type CommandSpec,
 	type OperatorPlan,
@@ -99,10 +102,18 @@ function diag(io: CliIo, level: "INFO" | "ERROR", event: string, fields: Readonl
 export async function atomicWriteJson(path: string, value: unknown): Promise<void> {
 	const serialized = serializeBoundedJson(value, MAX_EVIDENCE_BYTES);
 	if (!serialized.ok) throw new Error(serialized.error.message);
+	const beforeCreate = await validateSafeDestinationPath(path, "evidence output");
+	if (!beforeCreate.ok) throw new Error(beforeCreate.error.message);
 	await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+	const beforeWrite = await validateSafeDestinationPath(path, "evidence output");
+	if (!beforeWrite.ok) throw new Error(beforeWrite.error.message);
 	const temporary = `${path}.tmp-${process.pid}`;
 	try {
+		const safeTemporary = await validateSafeDestinationPath(temporary, "temporary evidence output");
+		if (!safeTemporary.ok) throw new Error(safeTemporary.error.message);
 		await writeFile(temporary, serialized.value, { mode: 0o600, flag: "wx" });
+		const beforeRename = await validateSafeDestinationPath(path, "evidence output");
+		if (!beforeRename.ok) throw new Error(beforeRename.error.message);
 		await rename(temporary, path);
 	} catch (error) {
 		try { await unlink(temporary); } catch { /* No temporary file exists. */ }
@@ -152,8 +163,8 @@ async function commandBuildRuntime(parsed: ParsedArguments, io: CliIo): Promise<
 	if (!jobs.ok) return jobs;
 	const backend = backendFromString(backendRaw.value);
 	if (!backend.ok) return backend;
-	const safeSource = validateSafeOperatorPath(source.value, "source repository");
-	const safeBuildRoot = validateSafeOperatorPath(buildRoot.value, "build root");
+	const safeSource = await validateSafeDestinationPath(source.value, "source repository");
+	const safeBuildRoot = await validateSafeDestinationPath(buildRoot.value, "build root");
 	if (!safeSource.ok) return safeSource;
 	if (!safeBuildRoot.ok) return safeBuildRoot;
 	if (backend.value === "sycl" && (icx === undefined || icpx === undefined || oneapiRoot === undefined)) return usage("SYCL build requires --icx, --icpx, and --oneapi-root");
@@ -173,12 +184,28 @@ async function commandBuildRuntime(parsed: ParsedArguments, io: CliIo): Promise<
 	const sourceIdentity = await sourceCheckoutEvidence(plan.value, safeSource.value);
 	if (!sourceIdentity.ok) return sourceIdentity;
 	for (const [event, command] of [["configure", commands.value.configure], ["build", commands.value.build]] as const) {
+		const sourceStillSafe = await validateSafeDestinationPath(safeSource.value, "source repository");
+		const buildStillSafe = await validateSafeDestinationPath(commands.value.buildDirectory, "isolated build directory");
+		if (!sourceStillSafe.ok) return sourceStillSafe;
+		if (!buildStillSafe.ok) return buildStillSafe;
 		diag(io, "INFO", `${event}-start`, { backend: backend.value, buildDirectory: commands.value.buildDirectory });
 		const result = await runBoundedCommand(command, { timeoutMs: BUILD_TIMEOUT_MS, maximumOutputBytes: MAX_COMMAND_OUTPUT_BYTES });
 		if (!result.ok) return result;
 		diag(io, "INFO", `${event}-complete`, { backend: backend.value });
 	}
-	return { ok: true, value: { buildDirectory: commands.value.buildDirectory, source: sourceIdentity.value } };
+	const cachePath = join(commands.value.buildDirectory, "CMakeCache.txt");
+	const metadataPath = join(commands.value.buildDirectory, "build-metadata.json");
+	const cache = await readBoundedCampaignFile(cachePath, MAX_COMMAND_OUTPUT_BYTES, "generated CMake cache");
+	const metadata = await readBoundedCampaignFile(metadataPath, 1_048_576, "generated build metadata");
+	if (!cache.ok) return { ok: false, error: { kind: "process", message: cache.error.message } };
+	if (!metadata.ok) return { ok: false, error: { kind: "process", message: metadata.error.message } };
+	let parsedMetadata: unknown;
+	try { parsedMetadata = JSON.parse(metadata.value.toString("utf8")); } catch { return usage("generated build metadata is not valid JSON"); }
+	if (!isRecord(parsedMetadata) || parsedMetadata.source_sha !== plan.value.runtime.commit) return usage("generated build metadata does not prove the exact pinned source commit");
+	const backendFlags = { sycl: backend.value === "sycl" ? "ON" : "OFF", vulkan: backend.value === "vulkan" ? "ON" : "OFF", openvino: backend.value === "openvino" ? "ON" : "OFF" };
+	const cacheText = cache.value.toString("utf8");
+	if (!["CMAKE_BUILD_TYPE:STRING=Release", `GGML_SYCL:BOOL=${backendFlags.sycl}`, `GGML_VULKAN:BOOL=${backendFlags.vulkan}`, `GGML_OPENVINO:BOOL=${backendFlags.openvino}`].every((line) => cacheText.split(/\r?\n/).includes(line))) return usage("generated CMake cache does not prove the requested isolated Release backend");
+	return { ok: true, value: { buildDirectory: commands.value.buildDirectory, source: sourceIdentity.value, cmakeCachePath: cachePath, buildMetadataPath: metadataPath } };
 }
 
 async function executableInside(buildDirectory: string, name: string): Promise<OperatorResult<string>> {
@@ -206,7 +233,7 @@ async function commandVerifyRuntime(parsed: ParsedArguments): Promise<OperatorRe
 	if (!backendRaw.ok) return backendRaw;
 	if (!evidenceDirectoryRaw.ok) return evidenceDirectoryRaw;
 	for (const [raw, label] of [[source.value, "source repository"], [buildDirectoryRaw.value, "build directory"], [evidenceDirectoryRaw.value, "evidence directory"]] as const) {
-		const safe = validateSafeOperatorPath(raw, label);
+		const safe = await validateSafeDestinationPath(raw, label);
 		if (!safe.ok) return safe;
 	}
 	const backend = backendFromString(backendRaw.value);
@@ -231,7 +258,7 @@ async function commandVerifyRuntime(parsed: ParsedArguments): Promise<OperatorRe
 	for (const binary of binaries) {
 		const linked = await runBoundedCommand({ executable: "ldd", args: [binary] }, { timeoutMs: COMMAND_TIMEOUT_MS, maximumOutputBytes: MAX_COMMAND_OUTPUT_BYTES });
 		if (!linked.ok) return linked;
-		libraries.push(`${binary}\n${linked.value.stdout}${linked.value.stderr}`);
+		libraries.push(stableLinkedLibraryEvidence(`${binary}\n${linked.value.stdout}${linked.value.stderr}`));
 	}
 	const checked = validateRuntimeBuildEvidence(plan.value, {
 		backend: backend.value,
@@ -254,8 +281,11 @@ async function commandVerifyRuntime(parsed: ParsedArguments): Promise<OperatorRe
 		formatVersion: 2,
 		kind: "runtime-build",
 		runtime: sourceIdentity.value,
+		sourceRepository: source.value,
 		backend: backend.value,
 		buildDirectory,
+		cmakeCachePath: join(buildDirectory, "CMakeCache.txt"),
+		buildMetadataPath: join(buildDirectory, "build-metadata.json"),
 		cmakeCacheSha256: createHash("sha256").update(cache.value).digest("hex"),
 		buildConfiguration: {
 			buildType: "Release",
@@ -313,6 +343,10 @@ function identityDigest(value: Record<string, unknown>): string {
 	return createHash("sha256").update(canonicalJson(body)).digest("hex");
 }
 
+function stableLinkedLibraryEvidence(value: string): string {
+	return value.split(/\r?\n/).map((line) => line.replace(/\s+\(0x[0-9a-f]+\)\s*$/i, "").trimEnd()).join("\n");
+}
+
 interface BoundExecutionIdentity {
 	readonly runtimeEvidencePath: string;
 	readonly runtimeEvidenceDigest: string;
@@ -339,11 +373,19 @@ export async function validateBoundExecutionIdentity(plan: OperatorPlan, pair: C
 	benchBinary: string;
 	modelPath: string;
 }>): Promise<OperatorResult<BoundExecutionIdentity>> {
+	for (const [path, label] of [[options.runtimeEvidencePath, "runtime evidence"], [options.modelEvidencePath, "model evidence"], [options.serverBinary, "server binary"], [options.cliBinary, "CLI binary"], [options.benchBinary, "bench binary"], [options.modelPath, "GGUF model"]] as const) {
+		const safe = await validateSafeDestinationPath(path, label);
+		if (!safe.ok) return safe;
+	}
 	const runtime = await readJsonEvidence(options.runtimeEvidencePath, "runtime evidence");
 	if (!runtime.ok) return runtime;
 	const runtimeDigest = identityDigest(runtime.value);
 	const buildBackend = pair.runtime.backend === "openvino-stateless" ? "openvino" : pair.runtime.backend;
-	if (runtime.value.formatVersion !== 2 || runtime.value.kind !== "runtime-build" || runtime.value.identityDigest !== runtimeDigest || pair.runtime.build !== runtimeDigest || runtime.value.backend !== buildBackend || !isRecord(runtime.value.runtime) || runtime.value.runtime.repository !== pair.runtime.repository || runtime.value.runtime.commit !== pair.runtime.commit || runtime.value.runtime.dirty !== false || !isRecord(runtime.value.binaries) || typeof runtime.value.cmakeCacheSha256 !== "string" || !/^[a-f0-9]{64}$/.test(runtime.value.cmakeCacheSha256) || !isRecord(runtime.value.buildMetadata) || runtime.value.buildMetadata.source_sha !== pair.runtime.commit || !isRecord(runtime.value.buildConfiguration) || runtime.value.buildConfiguration.buildType !== "Release" || !isRecord(runtime.value.buildConfiguration.enabledBackends) || !Array.isArray(runtime.value.linkedLibraries) || runtime.value.linkedLibraries.length !== 5 || !runtime.value.linkedLibraries.every((entry) => typeof entry === "string" && entry.trim() !== "" && !/\bnot found\b/i.test(entry)) || typeof runtime.value.serverVersion !== "string" || runtime.value.serverVersion.trim() === "") return usage("runtime evidence does not match the exact pair backend, commit, build flags, libraries, and build identity");
+	if (runtime.value.formatVersion !== 2 || runtime.value.kind !== "runtime-build" || runtime.value.identityDigest !== runtimeDigest || pair.runtime.build !== runtimeDigest || runtime.value.backend !== buildBackend || typeof runtime.value.sourceRepository !== "string" || !isAbsolute(runtime.value.sourceRepository) || !isRecord(runtime.value.runtime) || runtime.value.runtime.repository !== pair.runtime.repository || runtime.value.runtime.commit !== pair.runtime.commit || runtime.value.runtime.dirty !== false || !isRecord(runtime.value.binaries) || typeof runtime.value.buildDirectory !== "string" || !isAbsolute(runtime.value.buildDirectory) || runtime.value.cmakeCachePath !== join(runtime.value.buildDirectory, "CMakeCache.txt") || runtime.value.buildMetadataPath !== join(runtime.value.buildDirectory, "build-metadata.json") || typeof runtime.value.cmakeCacheSha256 !== "string" || !/^[a-f0-9]{64}$/.test(runtime.value.cmakeCacheSha256) || !isRecord(runtime.value.buildMetadata) || runtime.value.buildMetadata.source_sha !== pair.runtime.commit || !isRecord(runtime.value.buildConfiguration) || runtime.value.buildConfiguration.buildType !== "Release" || !isRecord(runtime.value.buildConfiguration.enabledBackends) || !Array.isArray(runtime.value.linkedLibraries) || runtime.value.linkedLibraries.length !== 5 || !runtime.value.linkedLibraries.every((entry) => typeof entry === "string" && entry.trim() !== "" && !/\bnot found\b/i.test(entry)) || typeof runtime.value.serverVersion !== "string" || runtime.value.serverVersion.trim() === "") return usage("runtime evidence does not match the exact pair backend, commit, build flags, libraries, and build identity");
+	const safeSourceRepository = await validateSafeDestinationPath(runtime.value.sourceRepository, "verified source repository");
+	if (!safeSourceRepository.ok) return safeSourceRepository;
+	const currentSourceIdentity = await sourceCheckoutEvidence(plan, safeSourceRepository.value);
+	if (!currentSourceIdentity.ok || canonicalJson(currentSourceIdentity.value) !== canonicalJson(runtime.value.runtime)) return usage("current source checkout no longer proves the exact clean pinned repository commit");
 	const expectedEnabled = { sycl: buildBackend === "sycl", vulkan: buildBackend === "vulkan", openvino: buildBackend === "openvino" };
 	if (canonicalJson(runtime.value.buildConfiguration.enabledBackends) !== canonicalJson(expectedEnabled) || (buildBackend === "sycl" && (typeof runtime.value.buildConfiguration.cCompiler !== "string" || !runtime.value.buildConfiguration.cCompiler.endsWith("/icx") || typeof runtime.value.buildConfiguration.cxxCompiler !== "string" || !runtime.value.buildConfiguration.cxxCompiler.endsWith("/icpx") || runtime.value.buildConfiguration.syclDeviceArch !== "acm-g10"))) return usage("runtime evidence build configuration does not match the exact isolated backend/toolchain");
 	const combinedLibraries = runtime.value.linkedLibraries.join("\n");
@@ -362,6 +404,36 @@ export async function validateBoundExecutionIdentity(plan: OperatorPlan, pair: C
 		if (actual.value !== entry.sha256) return usage(`${recordName} SHA-256 changed after runtime verification`);
 		binaries[role] = { path: expectedPath, sha256: entry.sha256 };
 	}
+	const actualCache = await readBoundedCampaignFile(runtime.value.cmakeCachePath as string, MAX_COMMAND_OUTPUT_BYTES, "current CMake cache");
+	if (!actualCache.ok) return { ok: false, error: { kind: "process", message: actualCache.error.message } };
+	const actualMetadata = await readBoundedCampaignFile(runtime.value.buildMetadataPath as string, 1_048_576, "current build metadata");
+	if (!actualMetadata.ok) return { ok: false, error: { kind: "process", message: actualMetadata.error.message } };
+	if (createHash("sha256").update(actualCache.value).digest("hex") !== runtime.value.cmakeCacheSha256) return usage("current CMake cache does not match verified runtime evidence");
+	let parsedActualMetadata: unknown;
+	try { parsedActualMetadata = JSON.parse(actualMetadata.value.toString("utf8")); } catch { return usage("current build metadata is not valid JSON"); }
+	if (canonicalJson(parsedActualMetadata) !== canonicalJson(runtime.value.buildMetadata)) return usage("current build metadata does not match verified runtime evidence");
+	const currentVersion = await runBoundedCommand({ executable: binaries.server!.path, args: ["--version"] }, { timeoutMs: COMMAND_TIMEOUT_MS, maximumOutputBytes: MAX_COMMAND_OUTPUT_BYTES });
+	if (!currentVersion.ok) return currentVersion;
+	const currentVersionText = `${currentVersion.value.stdout}${currentVersion.value.stderr}`;
+	if (currentVersionText !== runtime.value.serverVersion) return usage("current llama-server version does not match verified runtime evidence");
+	const currentLibraries: string[] = [];
+	for (const [recordName] of binaryRoles) {
+		const binary = (runtime.value.binaries[recordName] as Record<string, unknown>).path as string;
+		const linked = await runBoundedCommand({ executable: "ldd", args: [binary] }, { timeoutMs: COMMAND_TIMEOUT_MS, maximumOutputBytes: MAX_COMMAND_OUTPUT_BYTES });
+		if (!linked.ok) return linked;
+		currentLibraries.push(`${binary}\n${linked.value.stdout}${linked.value.stderr}`);
+	}
+	if (canonicalJson(currentLibraries.map(stableLinkedLibraryEvidence)) !== canonicalJson(runtime.value.linkedLibraries.map((entry) => stableLinkedLibraryEvidence(entry as string)))) return usage("current linked libraries do not match verified runtime evidence");
+	const currentRuntime = validateRuntimeBuildEvidence(plan, {
+		backend: buildBackend as BuildBackend,
+		buildDirectory: runtime.value.buildDirectory,
+		cmakeCache: actualCache.value.toString("utf8"),
+		buildMetadata: actualMetadata.value.toString("utf8"),
+		binaries: binaryRoles.map(([recordName]) => (runtime.value.binaries as Record<string, Record<string, unknown>>)[recordName]!.path as string),
+		versionOutput: currentVersionText,
+		linkedLibraries: currentLibraries.join("\n"),
+	});
+	if (!currentRuntime.ok) return currentRuntime;
 	const model = await readJsonEvidence(options.modelEvidencePath, "model evidence");
 	if (!model.ok) return model;
 	const modelDigest = identityDigest(model.value);
@@ -370,6 +442,11 @@ export async function validateBoundExecutionIdentity(plan: OperatorPlan, pair: C
 	const actualModelSha = await sha256File(options.modelPath, "model", MAX_MODEL_BYTES);
 	if (!actualModelSha.ok) return actualModelSha;
 	if (actualModelSha.value !== pair.model.sha256) return usage("GGUF SHA-256 changed after model verification");
+	const currentGgufMetadata = await readGgufMetadata(options.modelPath);
+	if (!currentGgufMetadata.ok) return currentGgufMetadata;
+	if (canonicalJson(currentGgufMetadata.value) !== canonicalJson(model.value.ggufMetadata)) return usage("current GGUF metadata does not match verified model evidence");
+	const currentGgufCheck = await runBoundedCommand({ executable: binaries.gguf!.path, args: [options.modelPath, "r", "n"] }, { timeoutMs: PREFLIGHT_OPERATION_TIMEOUT_MS, maximumOutputBytes: MAX_COMMAND_OUTPUT_BYTES });
+	if (!currentGgufCheck.ok) return currentGgufCheck;
 	const expectedConfig: Readonly<Record<string, unknown>> = {
 		binary: options.serverBinary,
 		cliBinary: options.cliBinary,
@@ -425,6 +502,27 @@ function pairWorkloadIdentityDigest(pair: CampaignPair): string {
 
 function serverWorkloadConfiguration(configuration: Readonly<Record<string, unknown>>): Readonly<Record<string, unknown>> {
 	return Object.fromEntries(Object.entries(configuration).filter(([key]) => key !== "preflightEvidence" && key !== "preflightEvidenceByStage"));
+}
+
+type StrictServerConfiguration = Readonly<{ host: string; port: number; contextTokens: number; gpuLayers: number; jinja: boolean; parallelism: number; requestTimeoutSeconds: number }>;
+
+function strictServerConfiguration(pair: CampaignPair, expectedContextTokens: number, postWarmupRequestLimitMs: number): OperatorResult<StrictServerConfiguration> {
+	const config = pair.serverConfiguration;
+	const values = {
+		host: config.host,
+		port: config.port,
+		contextTokens: config.contextTokens,
+		gpuLayers: config.gpuLayers,
+		jinja: config.jinja,
+		parallelism: config.parallelism,
+		requestTimeoutSeconds: config.requestTimeoutSeconds,
+	};
+	if (typeof values.host !== "string" || !Number.isInteger(values.port) || !Number.isInteger(values.contextTokens) || !Number.isInteger(values.gpuLayers) || typeof values.jinja !== "boolean" || !Number.isInteger(values.parallelism) || !Number.isInteger(values.requestTimeoutSeconds)) return usage("manifest serverConfiguration lacks the strict host/port/context/gpu/jinja/parallelism/timeout fields");
+	let endpoint: URL;
+	try { endpoint = new URL(pair.endpoint); } catch { return usage("pair endpoint is invalid"); }
+	const endpointHost = endpoint.hostname === "[::1]" ? "::1" : endpoint.hostname;
+	if (values.host !== endpointHost || values.port !== Number(endpoint.port) || values.contextTokens !== expectedContextTokens || Number(values.gpuLayers) < 0 || Number(values.gpuLayers) > 999 || Number(values.parallelism) < 1 || Number(values.parallelism) > 64 || Number(values.requestTimeoutSeconds) < 1 || Number(values.requestTimeoutSeconds) > 3_600 || Number(values.requestTimeoutSeconds) * 1_000 < postWarmupRequestLimitMs) return usage("manifest serverConfiguration does not exactly match the bounded endpoint/context/runtime request contract");
+	return { ok: true, value: values as StrictServerConfiguration };
 }
 
 async function loadCompletePairRecords(campaignPlan: CampaignPlan): Promise<OperatorResult<readonly CampaignCallRecord[]>> {
@@ -493,7 +591,7 @@ async function commandVerifyModel(parsed: ParsedArguments): Promise<OperatorResu
 	if (!ggufRaw.ok) return ggufRaw;
 	if (!expectedSha.ok) return expectedSha;
 	if (!evidenceDirectory.ok) return evidenceDirectory;
-	const safeEvidence = validateSafeOperatorPath(evidenceDirectory.value, "evidence directory");
+	const safeEvidence = await validateSafeDestinationPath(evidenceDirectory.value, "evidence directory");
 	if (!safeEvidence.ok) return safeEvidence;
 	const model = modelRaw.value;
 	const ggufBinary = ggufRaw.value;
@@ -539,6 +637,30 @@ interface ManagedProcess {
 	stop: () => Promise<void>;
 }
 
+export async function assertEndpointUnoccupied(endpoint: string): Promise<OperatorResult<void>> {
+	let url: URL;
+	try { url = new URL(endpoint); }
+	catch { return usage("server endpoint is not a valid URL"); }
+	if (url.protocol !== "http:" || (url.hostname !== "127.0.0.1" && url.hostname !== "[::1]") || url.port === "") return usage("server endpoint must be an explicit loopback HTTP port");
+	return new Promise((resolveCheck) => {
+		let settled = false;
+		const socket = connect({ host: url.hostname === "[::1]" ? "::1" : url.hostname, port: Number(url.port) });
+		const finish = (result: OperatorResult<void>): void => {
+			if (settled) return;
+			settled = true;
+			socket.destroy();
+			resolveCheck(result);
+		};
+		socket.setTimeout(500);
+		socket.once("connect", () => finish(usage(`server endpoint ${endpoint} is already occupied`)));
+		socket.once("timeout", () => finish({ ok: false, error: { kind: "timeout", message: `endpoint occupancy check exceeded 500ms for ${endpoint}` } }));
+		socket.once("error", (error: NodeJS.ErrnoException) => {
+			if (error.code === "ECONNREFUSED" || error.code === "EHOSTUNREACH") finish({ ok: true, value: undefined });
+			else finish({ ok: false, error: { kind: "process", message: `could not prove endpoint is unoccupied: ${error.message}` } });
+		});
+	});
+}
+
 function startManagedProcess(spec: CommandSpec, maximumOutputBytes: number): OperatorResult<ManagedProcess> {
 	let child: ChildProcess;
 	try {
@@ -557,12 +679,9 @@ function startManagedProcess(spec: CommandSpec, maximumOutputBytes: number): Ope
 	let bytes = 0;
 	let overflow = false;
 	let startupError: Error | null = null;
-	const terminate = (signal: NodeJS.Signals): void => {
-		try { process.kill(process.platform === "win32" ? child.pid! : -child.pid!, signal); } catch { /* Already stopped. */ }
-	};
 	const capture = (target: Buffer[], chunk: Buffer): void => {
 		bytes += chunk.byteLength;
-		if (bytes > maximumOutputBytes) { overflow = true; terminate("SIGTERM"); return; }
+		if (bytes > maximumOutputBytes) { overflow = true; void terminateOwnedProcessGroup(child.pid); return; }
 		target.push(Buffer.from(chunk));
 	};
 	child.stdout?.on("data", (chunk: Buffer) => capture(stdout, chunk));
@@ -570,7 +689,6 @@ function startManagedProcess(spec: CommandSpec, maximumOutputBytes: number): Ope
 	child.on("error", (error) => { startupError = error; });
 	const stopped = new Promise<Readonly<{ code: number | null; signal: NodeJS.Signals | null }>>((resolveStopped) => {
 		child.on("close", (code, signal) => {
-			unregisterOwnedProcessGroup(child.pid);
 			resolveStopped({ code, signal });
 		});
 	});
@@ -580,10 +698,9 @@ function startManagedProcess(spec: CommandSpec, maximumOutputBytes: number): Ope
 		value: {
 			child, stdout, stderr, stopped, startupError: () => startupError,
 			stop: async () => {
-				if (child.exitCode === null && child.signalCode === null) terminate("SIGTERM");
-				const escalation = setTimeout(() => terminate("SIGKILL"), 2_000);
-				await stopped;
-				clearTimeout(escalation);
+				await terminateOwnedProcessGroup(child.pid);
+				await Promise.race([stopped, new Promise<void>((resolveWait) => setTimeout(resolveWait, 2_000))]);
+				unregisterOwnedProcessGroup(child.pid);
 				if (overflow) throw new Error(`managed process output exceeded ${maximumOutputBytes} bytes`);
 			},
 		},
@@ -636,7 +753,10 @@ async function waitForHealth(endpoint: string, processHandle: ManagedProcess): P
 		if (startupError !== null) return { ok: false, error: { kind: "process", message: `could not start server: ${startupError.message}` } };
 		if (processHandle.child.exitCode !== null || processHandle.child.signalCode !== null) return { ok: false, error: { kind: "process", message: "server exited before its health endpoint became ready" } };
 		const health = await fetchJson(new URL("health", endpoint.endsWith("/") ? endpoint : `${endpoint}/`).href, { method: "GET" }, 2_000);
-		if (health.ok) return { ok: true, value: undefined };
+		if (health.ok) {
+			if (processHandle.child.pid === undefined || processHandle.child.exitCode !== null || processHandle.child.signalCode !== null) return { ok: false, error: { kind: "process", message: "health response was not served while the owned server child remained alive" } };
+			return { ok: true, value: undefined };
+		}
 		await new Promise<void>((resolveWait) => setTimeout(resolveWait, 500));
 	}
 	return { ok: false, error: { kind: "timeout", message: `server health did not become ready within ${PREFLIGHT_SERVER_START_TIMEOUT_MS}ms` } };
@@ -659,6 +779,32 @@ function isInputTokenResponse(value: unknown): value is { readonly input_tokens:
 	return typeof value === "object" && value !== null && Number.isInteger((value as { input_tokens?: unknown }).input_tokens) && Number((value as { input_tokens: number }).input_tokens) > 0;
 }
 
+export function validatePromptPreflightEvidence(campaignPlan: CampaignPlan, evidence: unknown): OperatorResult<Readonly<{ maximumInputTokens: number }>> {
+	if (!Array.isArray(evidence)) return usage("prompt preflight evidence must be an array");
+	const uniqueCalls = Array.from(new Map(campaignPlan.calls.map((call) => [`${call.tripleId}|${call.arm}`, call])).values());
+	if (evidence.length !== uniqueCalls.length) return usage("prompt preflight evidence does not contain every exact stage prompt shape");
+	const expected = new Map(uniqueCalls.map((call) => {
+		const promptId = `${call.tripleId}|${call.arm}`;
+		const messages = buildCampaignMessages(call.triple, call.arm).messages;
+		return [promptId, { call, promptSha256: createHash("sha256").update(JSON.stringify(messages)).digest("hex") }] as const;
+	}));
+	const observed = new Set<string>();
+	let maximumInputTokens = 0;
+	for (const [index, entry] of evidence.entries()) {
+		if (!isRecord(entry) || typeof entry.promptId !== "string" || typeof entry.tripleId !== "string" || typeof entry.arm !== "string" || typeof entry.promptSha256 !== "string" || !Number.isInteger(entry.inputTokens) || Number(entry.inputTokens) < 1 || !isRecord(entry.response)) return usage(`prompt preflight evidence row ${index + 1} is malformed`);
+		const expectedEntry = expected.get(entry.promptId);
+		if (expectedEntry === undefined || observed.has(entry.promptId) || entry.tripleId !== expectedEntry.call.tripleId || entry.arm !== expectedEntry.call.arm || entry.promptSha256 !== expectedEntry.promptSha256) return usage(`prompt preflight evidence row ${index + 1} is substituted, duplicated, or has the wrong digest`);
+		const response = entry.response;
+		if ((response.channel !== "content" && response.channel !== "reasoning_content") || !isRecord(response.decision) || !Number.isInteger(response.inputTokens) || Number(response.inputTokens) !== Number(entry.inputTokens) || !Number.isInteger(response.outputTokens) || Number(response.outputTokens) < 0 || typeof response.elapsedMs !== "number" || !Number.isFinite(response.elapsedMs) || response.elapsedMs < 0) return usage(`prompt preflight evidence row ${index + 1} has a malformed server response`);
+		const decision = validateDecision(response.decision);
+		if (!decision.ok) return usage(`prompt preflight evidence row ${index + 1} has an invalid decision: ${decision.error.message}`);
+		observed.add(entry.promptId);
+		maximumInputTokens = Math.max(maximumInputTokens, Number(entry.inputTokens));
+	}
+	if (observed.size !== expected.size || [...expected.keys()].some((key) => !observed.has(key))) return usage("prompt preflight evidence has the wrong exact prompt set");
+	return { ok: true, value: { maximumInputTokens } };
+}
+
 async function commandPreflight(parsed: ParsedArguments, io: CliIo): Promise<OperatorResult<unknown>> {
 	const plan = await loadPlanOption(parsed);
 	const manifestRaw = required(parsed, "--manifest");
@@ -677,7 +823,7 @@ async function commandPreflight(parsed: ParsedArguments, io: CliIo): Promise<Ope
 	if (!plan.ok || !manifestRaw.ok || !pairId.ok || !modelRaw.ok || !cliRaw.ok || !serverRaw.ok || !benchRaw.ok || !gpuStatsRaw.ok || !gpuDevice.ok || !evidenceDirectory.ok || !runtimeEvidenceRaw.ok || !modelEvidenceRaw.ok || !contextTokens.ok) return usage("invalid preflight arguments");
 	if (!isAbsolute(gpuStatsRaw.value)) return usage("--gpu-stats-bin must be an explicit absolute executable path");
 	for (const [raw, label] of [[manifestRaw.value, "campaign manifest"], [evidenceDirectory.value, "evidence directory"], [runtimeEvidenceRaw.value, "runtime evidence"], [modelEvidenceRaw.value, "model evidence"]] as const) {
-		const safe = validateSafeOperatorPath(raw, label);
+		const safe = await validateSafeDestinationPath(raw, label);
 		if (!safe.ok) return safe;
 	}
 	const manifestPath = manifestRaw.value;
@@ -697,6 +843,8 @@ async function commandPreflight(parsed: ParsedArguments, io: CliIo): Promise<Ope
 		modelPath: modelRaw.value,
 	});
 	if (!boundIdentity.ok) return boundIdentity;
+	const strictConfiguration = strictServerConfiguration(campaignPlan.value.pair, contextTokens.value, campaignPlan.value.manifest.postWarmupRequestLimitMs);
+	if (!strictConfiguration.ok) return strictConfiguration;
 	const provisional = planPairPreflight(plan.value, {
 		pairId: pairId.value,
 		modelPath: modelRaw.value,
@@ -707,11 +855,14 @@ async function commandPreflight(parsed: ParsedArguments, io: CliIo): Promise<Ope
 		contextTokens: contextTokens.value,
 		productionPromptDepth: 1,
 		cache: campaignPlan.value.pair.cache,
+		serverConfiguration: strictConfiguration.value,
 	});
 	if (!provisional.ok) return provisional;
 	diag(io, "INFO", "operation-preflight-start", { pairId: pairId.value });
 	const operation = await runBoundedCommand(provisional.value.operation, { timeoutMs: PREFLIGHT_OPERATION_TIMEOUT_MS, maximumOutputBytes: MAX_COMMAND_OUTPUT_BYTES });
 	if (!operation.ok) return operation;
+	const endpointAvailable = await assertEndpointUnoccupied(campaignPlan.value.pair.endpoint);
+	if (!endpointAvailable.ok) return endpointAvailable;
 	const server = startManagedProcess(provisional.value.server, MAX_COMMAND_OUTPUT_BYTES);
 	if (!server.ok) return server;
 	const gpuStats = startManagedProcess({ executable: gpuStatsRaw.value, args: ["-J", "-m", "-s", "250", "-n", "0", "-d", gpuDevice.value, "-o", "-"] }, MAX_COMMAND_OUTPUT_BYTES);
@@ -722,17 +873,6 @@ async function commandPreflight(parsed: ParsedArguments, io: CliIo): Promise<Ope
 		if (!health.ok) return health;
 		diag(io, "INFO", "server-preflight-ready", { pairId: pairId.value, pid: server.value.child.pid });
 		const uniqueCalls = Array.from(new Map(campaignPlan.value.calls.map((call) => [`${call.tripleId}|${call.arm}`, call])).values());
-		const depths: Array<Readonly<{ promptId: string; arm: string; inputTokens: number }>> = [];
-		for (const call of uniqueCalls) {
-			const prompt = buildCampaignMessages(call.triple, call.arm);
-			const body = { model: campaignPlan.value.pair.model.name, messages: prompt.messages, max_tokens: 512, temperature: call.temperature, seed: call.seed, json_schema: campaignPlan.value.manifest.decisionSchema.value };
-			const counted = await fetchJson(provisional.value.tokenDepthEndpoint, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }, COMMAND_TIMEOUT_MS);
-			if (!counted.ok) return counted;
-			if (!isInputTokenResponse(counted.value.value)) return { ok: false, error: { kind: "process", message: "input-token endpoint returned an invalid shape" } };
-			depths.push({ promptId: `${call.tripleId}|${call.arm}`, arm: call.arm, inputTokens: counted.value.value.input_tokens });
-		}
-		const productionPromptDepth = Math.max(...depths.map((entry) => entry.inputTokens));
-		if (productionPromptDepth + 512 > contextTokens.value) return usage(`context ${contextTokens.value} does not cover measured prompt depth ${productionPromptDepth} plus 512 output tokens`);
 		const firstCall = campaignPlan.value.calls[0];
 		if (firstCall === undefined) return usage("campaign plan has no preflight call");
 		const firstPrompt = buildCampaignMessages(firstCall.triple, firstCall.arm);
@@ -752,6 +892,24 @@ async function commandPreflight(parsed: ParsedArguments, io: CliIo): Promise<Ope
 			if (!snapshot.ok) return snapshot;
 			memory.push({ request: index === 0 ? "cold" : "warm", ...snapshot.value });
 		}
+		const prompts: Array<Readonly<{ promptId: string; tripleId: string; arm: string; promptSha256: string; inputTokens: number; response: Readonly<{ channel: string; decision: unknown; inputTokens: number; outputTokens: number; elapsedMs: number }> }>> = [];
+		for (const call of uniqueCalls) {
+			const prompt = buildCampaignMessages(call.triple, call.arm);
+			const body = { model: campaignPlan.value.pair.model.name, messages: prompt.messages, max_tokens: 512, temperature: call.temperature, seed: call.seed, json_schema: campaignPlan.value.manifest.decisionSchema.value };
+			const counted = await fetchJson(provisional.value.tokenDepthEndpoint, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }, COMMAND_TIMEOUT_MS);
+			if (!counted.ok) return counted;
+			if (!isInputTokenResponse(counted.value.value)) return { ok: false, error: { kind: "process", message: "input-token endpoint returned an invalid shape" } };
+			const answered = await fetchJson(requestUrl, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }, PREFLIGHT_REQUEST_TIMEOUT_MS);
+			if (!answered.ok) return answered;
+			const validated = validateServerDecisionResponse(answered.value.value);
+			if (!validated.ok) return validated;
+			if (validated.value.inputTokens !== counted.value.value.input_tokens) return { ok: false, error: { kind: "process", message: `server/tokenizer input-token mismatch for ${call.tripleId}|${call.arm}` } };
+			prompts.push({ promptId: `${call.tripleId}|${call.arm}`, tripleId: call.tripleId, arm: call.arm, promptSha256: createHash("sha256").update(JSON.stringify(prompt.messages)).digest("hex"), inputTokens: counted.value.value.input_tokens, response: { ...validated.value, elapsedMs: answered.value.elapsedMs } });
+		}
+		const promptValidation = validatePromptPreflightEvidence(campaignPlan.value, prompts);
+		if (!promptValidation.ok) return promptValidation;
+		const productionPromptDepth = promptValidation.value.maximumInputTokens;
+		if (productionPromptDepth + 512 > contextTokens.value) return usage(`context ${contextTokens.value} does not cover measured prompt depth ${productionPromptDepth} plus 512 output tokens`);
 		await server.value.stop();
 		await gpuStats.value.stop();
 		const vramOutput = Buffer.concat(gpuStats.value.stdout).toString("utf8");
@@ -767,6 +925,7 @@ async function commandPreflight(parsed: ParsedArguments, io: CliIo): Promise<Ope
 			contextTokens: contextTokens.value,
 			productionPromptDepth,
 			cache: campaignPlan.value.pair.cache,
+			serverConfiguration: strictConfiguration.value,
 		});
 		if (!finalPlan.ok) return finalPlan;
 		const benchmarks: Array<Readonly<{ label: string; metrics: unknown }>> = [];
@@ -794,15 +953,17 @@ async function commandPreflight(parsed: ParsedArguments, io: CliIo): Promise<Ope
 				decisionSchemaSha256: campaignPlan.value.manifest.decisionSchema.sha256,
 				campaignPairIdentityDigest: campaignPairIdentityDigest(campaignPlan.value),
 				plannedCalls: campaignPlan.value.calls.length,
-				distinctPromptShapes: depths.length,
+				distinctPromptShapes: prompts.length,
 			},
 			executionIdentity: boundIdentity.value,
 			serverBinary: serverRaw.value,
+			serverConfiguration: strictConfiguration.value,
+			serverCommand: provisional.value.server,
 			modelPath: modelRaw.value,
 			cache: campaignPlan.value.pair.cache,
 			operation: { passed: true, stdout: operation.value.stdout, stderr: operation.value.stderr },
 			server: { passed: true, coldRequestMs: latencies[0], warmRequestMs: latencies.slice(1), log: Buffer.concat(server.value.stderr).toString("utf8") },
-			productionPromptDepth: { maximum: productionPromptDepth, prompts: depths },
+			productionPromptDepth: { maximum: productionPromptDepth, prompts },
 			performance: { passed: true, benchmarks, ramKiB: memory, vramSamples: vramSamples.value },
 		};
 		const evidencePath = join(evidenceDirectory.value, `preflight-${campaignPlan.value.manifest.stage}-${pairId.value}.json`);
@@ -822,7 +983,7 @@ async function commandCompatibilityGate(parsed: ParsedArguments): Promise<Operat
 	if (!manifestRaw.ok) return manifestRaw;
 	if (!pairId.ok) return pairId;
 	if (!outputRaw.ok) return outputRaw;
-	for (const [raw, label] of [[manifestRaw.value, "campaign manifest"], [outputRaw.value, "gate output"]] as const) { const safe = validateSafeOperatorPath(raw, label); if (!safe.ok) return safe; }
+	for (const [raw, label] of [[manifestRaw.value, "campaign manifest"], [outputRaw.value, "gate output"]] as const) { const safe = await validateSafeDestinationPath(raw, label); if (!safe.ok) return safe; }
 	const campaignPlan = await planCampaignPair({ manifestPath: manifestRaw.value, pairId: pairId.value });
 	if (!campaignPlan.ok) return { ok: false, error: { kind: "process", message: campaignPlan.error.message } };
 	if (campaignPlan.value.manifest.stage !== "compatibility") return usage("compatibility-gate requires a compatibility manifest");
@@ -869,7 +1030,7 @@ async function commandStageCompletion(parsed: ParsedArguments): Promise<Operator
 	if (!manifestRaw.ok) return manifestRaw;
 	if (!pairId.ok) return pairId;
 	if (!outputRaw.ok) return outputRaw;
-	for (const [raw, label] of [[manifestRaw.value, "campaign manifest"], [outputRaw.value, "completion output"]] as const) { const safe = validateSafeOperatorPath(raw, label); if (!safe.ok) return safe; }
+	for (const [raw, label] of [[manifestRaw.value, "campaign manifest"], [outputRaw.value, "completion output"]] as const) { const safe = await validateSafeDestinationPath(raw, label); if (!safe.ok) return safe; }
 	const campaignPlan = await planCampaignPair({ manifestPath: manifestRaw.value, pairId: pairId.value });
 	if (!campaignPlan.ok) return { ok: false, error: { kind: "process", message: campaignPlan.error.message } };
 	if (campaignPlan.value.manifest.stage !== "quality") return usage("stage-completion requires a quality manifest");
@@ -885,8 +1046,8 @@ function phaseFromString(value: string): OperatorResult<WorkflowPhase> {
 }
 
 async function loadCanonicalSelectionAggregate(path: string, campaignRoot: string): Promise<OperatorResult<CampaignAggregate>> {
-	const safePath = validateSafeOperatorPath(path, "selection aggregate");
-	const safeRoot = validateSafeOperatorPath(campaignRoot, "primary campaign root");
+	const safePath = await validateSafeDestinationPath(path, "selection aggregate");
+	const safeRoot = await validateSafeDestinationPath(campaignRoot, "primary campaign root");
 	if (!safePath.ok) return safePath;
 	if (!safeRoot.ok) return safeRoot;
 	const current = await aggregateCampaign({ campaignRoot: safeRoot.value });
@@ -915,8 +1076,8 @@ async function commandRunStage(parsed: ParsedArguments): Promise<OperatorResult<
 	if (!plan.ok || !phaseRaw.ok || !manifestRaw.ok || !pairId.ok || !runnerBin.ok || !runnerScript.ok || !preflightRaw.ok) return usage("invalid run-stage arguments");
 	const phase = phaseFromString(phaseRaw.value);
 	if (!phase.ok) return phase;
-	const safeManifest = validateSafeOperatorPath(manifestRaw.value, "campaign manifest");
-	const safePreflight = validateSafeOperatorPath(preflightRaw.value, "preflight evidence");
+	const safeManifest = await validateSafeDestinationPath(manifestRaw.value, "campaign manifest");
+	const safePreflight = await validateSafeDestinationPath(preflightRaw.value, "preflight evidence");
 	if (!safeManifest.ok) return safeManifest;
 	if (!safePreflight.ok) return safePreflight;
 	const manifestPath = safeManifest.value;
@@ -934,7 +1095,7 @@ async function commandRunStage(parsed: ParsedArguments): Promise<OperatorResult<
 		const gatePath = parsed.values.get("--compatibility-gate");
 		const compatibilityManifestPath = parsed.values.get("--compatibility-manifest");
 		if (gatePath === undefined || compatibilityManifestPath === undefined) return usage("--compatibility-gate and --compatibility-manifest are required for quality");
-		for (const [raw, label] of [[gatePath, "compatibility gate"], [compatibilityManifestPath, "compatibility manifest"]] as const) { const safe = validateSafeOperatorPath(raw, label); if (!safe.ok) return safe; }
+		for (const [raw, label] of [[gatePath, "compatibility gate"], [compatibilityManifestPath, "compatibility manifest"]] as const) { const safe = await validateSafeDestinationPath(raw, label); if (!safe.ok) return safe; }
 		const compatibilityPlan = await planCampaignPair({ manifestPath: compatibilityManifestPath, pairId: pairId.value });
 		if (!compatibilityPlan.ok) return { ok: false, error: { kind: "process", message: compatibilityPlan.error.message } };
 		const currentGate = await canonicalCompatibilityGate(compatibilityPlan.value);
@@ -963,7 +1124,7 @@ async function commandRunStage(parsed: ParsedArguments): Promise<OperatorResult<
 		const completionPath = parsed.values.get("--turbo4-completion");
 		const turbo4ManifestPath = parsed.values.get("--turbo4-manifest");
 		if (completionPath === undefined || turbo4ManifestPath === undefined) return usage("--turbo4-completion and --turbo4-manifest are required for turbo3");
-		for (const [raw, label] of [[completionPath, "turbo4 completion"], [turbo4ManifestPath, "turbo4 manifest"]] as const) { const safe = validateSafeOperatorPath(raw, label); if (!safe.ok) return safe; }
+		for (const [raw, label] of [[completionPath, "turbo4 completion"], [turbo4ManifestPath, "turbo4 manifest"]] as const) { const safe = await validateSafeDestinationPath(raw, label); if (!safe.ok) return safe; }
 		const turbo4Plan = await planCampaignPair({ manifestPath: turbo4ManifestPath, pairId: pairId.value });
 		if (!turbo4Plan.ok) return { ok: false, error: { kind: "process", message: turbo4Plan.error.message } };
 		if (turbo4Plan.value.pair.cache.keyType !== "q8_0" || turbo4Plan.value.pair.cache.valueType !== "turbo4") return usage("turbo4 manifest does not use q8_0/turbo4");
@@ -1007,6 +1168,8 @@ async function commandRunStage(parsed: ParsedArguments): Promise<OperatorResult<
 		modelPath: modelPath as string,
 	});
 	if (!boundIdentity.ok) return boundIdentity;
+	const strictConfiguration = strictServerConfiguration(pair, Number(contextTokens), manifest.value.postWarmupRequestLimitMs);
+	if (!strictConfiguration.ok) return strictConfiguration;
 	const campaignPlanForIdentity = await planCampaignPair({ manifestPath, pairId: pairId.value });
 	if (!campaignPlanForIdentity.ok) return { ok: false, error: { kind: "process", message: campaignPlanForIdentity.error.message } };
 	const expectedPromptShapes = new Set(campaignPlanForIdentity.value.calls.map((call) => `${call.tripleId}|${call.arm}`)).size;
@@ -1015,7 +1178,8 @@ async function commandRunStage(parsed: ParsedArguments): Promise<OperatorResult<
 	const performance = preflightRecord !== null && isRecord(preflightRecord.performance) ? preflightRecord.performance : null;
 	const promptDepth = preflightRecord !== null && isRecord(preflightRecord.productionPromptDepth) ? preflightRecord.productionPromptDepth : null;
 	const maximumDepth = promptDepth?.maximum;
-	const validPromptDepth = typeof maximumDepth === "number" && Number.isInteger(maximumDepth) && maximumDepth > 0 && maximumDepth + 512 <= Number(contextTokens) && Array.isArray(promptDepth?.prompts) && promptDepth.prompts.length === expectedPromptShapes && promptDepth.prompts.every((sample) => isRecord(sample) && typeof sample.promptId === "string" && typeof sample.arm === "string" && Number.isInteger(sample.inputTokens) && Number(sample.inputTokens) > 0 && Number(sample.inputTokens) <= maximumDepth) && Math.max(...promptDepth.prompts.map((sample) => Number((sample as Record<string, unknown>).inputTokens))) === maximumDepth;
+	const promptValidation = promptDepth === null ? usage("preflight evidence lacks exact prompt validations") : validatePromptPreflightEvidence(campaignPlanForIdentity.value, promptDepth.prompts);
+	const validPromptDepth = promptValidation.ok && typeof maximumDepth === "number" && Number.isInteger(maximumDepth) && maximumDepth > 0 && maximumDepth + 512 <= Number(contextTokens) && promptValidation.value.maximumInputTokens === maximumDepth && expectedPromptShapes === campaignPlanForIdentity.value.calls.reduce((set, call) => set.add(`${call.tripleId}|${call.arm}`), new Set<string>()).size;
 	const expectedBenchmarks = [
 		{ label: "production-pp", promptTokens: maximumDepth, generationTokens: 0, depthTokens: 0 },
 		{ label: "pp512", promptTokens: 512, generationTokens: 0, depthTokens: 0 },
@@ -1028,7 +1192,7 @@ async function commandRunStage(parsed: ParsedArguments): Promise<OperatorResult<
 	const validRam = performance !== null && Array.isArray(performance.ramKiB) && performance.ramKiB.length === 4 && performance.ramKiB.every((sample) => isRecord(sample) && (sample.request === "cold" || sample.request === "warm") && typeof sample.vmRssKiB === "number" && sample.vmRssKiB >= 0 && typeof sample.vmHwmKiB === "number" && sample.vmHwmKiB >= sample.vmRssKiB);
 	const validVram = performance !== null && Array.isArray(performance.vramSamples) && performance.vramSamples.length > 0 && performance.vramSamples.every((sample) => isRecord(sample) && typeof sample.vramBytes === "number" && sample.vramBytes >= 0 && typeof sample.totalVramBytes === "number" && sample.totalVramBytes >= sample.vramBytes);
 	const validServerLatencies = preflightRecord !== null && isRecord(preflightRecord.server) && typeof preflightRecord.server.coldRequestMs === "number" && preflightRecord.server.coldRequestMs >= 0 && Array.isArray(preflightRecord.server.warmRequestMs) && preflightRecord.server.warmRequestMs.length === 3 && preflightRecord.server.warmRequestMs.every((latency) => typeof latency === "number" && Number.isFinite(latency) && latency >= 0);
-	if (preflightRecord === null || preflightRecord.formatVersion !== 2 || preflightRecord.kind !== "pair-preflight" || preflightRecord.pairId !== pairId.value || preflightRecord.endpoint !== pair.endpoint || !isRecord(preflightRecord.operation) || preflightRecord.operation.passed !== true || !isRecord(preflightRecord.server) || preflightRecord.server.passed !== true || performance?.passed !== true || preflightRecord.serverBinary !== binary || preflightRecord.modelPath !== modelPath || canonicalJson(preflightRecord.cache) !== canonicalJson(pair.cache) || canonicalJson(preflightRecord.executionIdentity) !== canonicalJson(boundIdentity.value) || preflightManifest?.campaignId !== manifest.value.campaignId || preflightManifest.stage !== manifest.value.stage || preflightManifest.corpusSha256 !== manifest.value.corpus.sha256 || preflightManifest.decisionSchemaSha256 !== manifest.value.decisionSchema.sha256 || preflightManifest.campaignPairIdentityDigest !== campaignPairIdentityDigest(campaignPlanForIdentity.value) || preflightManifest.plannedCalls !== campaignPlanForIdentity.value.calls.length || preflightManifest.distinctPromptShapes !== expectedPromptShapes || !validPromptDepth || !validServerLatencies || !validBenchmarks || !validRam || !validVram) {
+	if (preflightRecord === null || preflightRecord.formatVersion !== 2 || preflightRecord.kind !== "pair-preflight" || preflightRecord.pairId !== pairId.value || preflightRecord.endpoint !== pair.endpoint || !isRecord(preflightRecord.operation) || preflightRecord.operation.passed !== true || !isRecord(preflightRecord.server) || preflightRecord.server.passed !== true || performance?.passed !== true || preflightRecord.serverBinary !== binary || preflightRecord.modelPath !== modelPath || canonicalJson(preflightRecord.cache) !== canonicalJson(pair.cache) || canonicalJson(preflightRecord.executionIdentity) !== canonicalJson(boundIdentity.value) || canonicalJson(preflightRecord.serverConfiguration) !== canonicalJson(strictConfiguration.value) || preflightManifest?.campaignId !== manifest.value.campaignId || preflightManifest.stage !== manifest.value.stage || preflightManifest.corpusSha256 !== manifest.value.corpus.sha256 || preflightManifest.decisionSchemaSha256 !== manifest.value.decisionSchema.sha256 || preflightManifest.campaignPairIdentityDigest !== campaignPairIdentityDigest(campaignPlanForIdentity.value) || preflightManifest.plannedCalls !== campaignPlanForIdentity.value.calls.length || preflightManifest.distinctPromptShapes !== expectedPromptShapes || !validPromptDepth || !validServerLatencies || !validBenchmarks || !validRam || !validVram) {
 		return usage("preflight evidence does not prove this exact pair endpoint/binary/model/cache passed operation, server, and performance checks");
 	}
 	const lifecyclePlan = planPairPreflight(plan.value, {
@@ -1041,11 +1205,15 @@ async function commandRunStage(parsed: ParsedArguments): Promise<OperatorResult<
 		contextTokens: Number(contextTokens),
 		productionPromptDepth: 1,
 		cache: pair.cache,
+		serverConfiguration: strictConfiguration.value,
 	});
 	if (!lifecyclePlan.ok) return lifecyclePlan;
+	if (preflightRecord === null || canonicalJson(preflightRecord.serverCommand) !== canonicalJson(lifecyclePlan.value.server)) return usage("preflight server argv does not match the exact current manifest configuration");
 	for (const path of [runnerBin.value, runnerScript.value]) {
 		if (!isAbsolute(path)) return usage("runner binary and script must be explicit absolute paths");
 	}
+	const endpointAvailable = await assertEndpointUnoccupied(pair.endpoint);
+	if (!endpointAvailable.ok) return endpointAvailable;
 	const server = startManagedProcess(lifecyclePlan.value.server, MAX_COMMAND_OUTPUT_BYTES);
 	if (!server.ok) return server;
 	const warmupEvidencePath = join(dirname(manifestPath), `.warmup-${pairId.value}-${process.pid}.json`);
@@ -1067,17 +1235,20 @@ async function commandRunStage(parsed: ParsedArguments): Promise<OperatorResult<
 			if (!validated.ok) return validated;
 			samples.push({ valid: true, elapsedMs: response.value.elapsedMs });
 		}
+		if (server.value.child.exitCode !== null || server.value.child.signalCode !== null || server.value.child.pid === undefined) return { ok: false, error: { kind: "process", message: "owned campaign server exited before warm authorization" } };
+		const warmupCapability = randomBytes(32).toString("base64url");
 		await atomicWriteJson(warmupEvidencePath, {
-			formatVersion: 1,
+			formatVersion: 2,
 			kind: "campaign-warmup",
 			campaignPairIdentityDigest: campaignPairIdentityDigest(campaignPlan.value),
+			capabilitySha256: createHash("sha256").update(warmupCapability).digest("hex"),
 			pairId: pairId.value,
 			endpoint: pair.endpoint,
 			createdAtUnixMs: Date.now(),
 			cold: samples[0],
 			warm: samples[1],
 		});
-		const command = { executable: runnerBin.value, args: [runnerScript.value, "--manifest", manifestPath, "--pair", pairId.value, "--warmup-evidence", warmupEvidencePath] } satisfies CommandSpec;
+		const command = { executable: runnerBin.value, args: [runnerScript.value, "--manifest", manifestPath, "--pair", pairId.value, "--warmup-evidence", warmupEvidencePath], env: { MRGR_ADJUDICATOR_WARMUP_CAPABILITY: warmupCapability } } satisfies CommandSpec;
 		return await runBoundedCommand(command, { timeoutMs: 86_400_000, maximumOutputBytes: MAX_COMMAND_OUTPUT_BYTES });
 	} finally {
 		try { await unlink(warmupEvidencePath); } catch { /* Runner normally consumes this one-shot record. */ }

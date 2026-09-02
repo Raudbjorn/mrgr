@@ -347,7 +347,8 @@ function failureCounts(records: readonly CampaignCallRecord[]): Record<HardGateF
 }
 
 function measuredCompatibility(pair: LoadedStagePair): Result<CompatibilityMeasured> {
-	const warm = pair.records.filter((record) => record.timings.warm).map((record) => record.timings.totalMs);
+	if (pair.records.some((record) => !record.timings.warm)) return failure(`compatibility/${pair.plan.pair.pairId} contains cold or unverified calls`);
+	const warm = pair.records.map((record) => record.timings.totalMs);
 	const latency = summarizePercentiles(warm);
 	if (!latency.ok) return latency;
 	const counts = failureCounts(pair.records);
@@ -384,6 +385,7 @@ function addOutcome(counts: OutcomeCounts, record: CampaignCallRecord, correct: 
 }
 
 function measuredQuality(pair: LoadedStagePair): Result<QualityMeasured> {
+	if (pair.records.some((record) => !record.timings.warm)) return failure(`quality/${pair.plan.pair.pairId} contains cold or unverified calls`);
 	let overall = emptyCounts();
 	const arms: Record<CampaignArm, OutcomeCounts> = {
 		"hunk-only": emptyCounts(),
@@ -395,7 +397,7 @@ function measuredQuality(pair: LoadedStagePair): Result<QualityMeasured> {
 		overall = addOutcome(overall, record, correct);
 		arms[record.arm] = addOutcome(arms[record.arm], record, correct);
 	}
-	const latency = summarizePercentiles(pair.records.filter((record) => record.timings.warm).map((record) => record.timings.totalMs));
+	const latency = summarizePercentiles(pair.records.map((record) => record.timings.totalMs));
 	if (!latency.ok) return latency;
 	if (latency.value.p95 === null) return failure(`quality/${pair.plan.pair.pairId} has no recorded warm calls`);
 	return { ok: true, value: { status: "measured", overall, arms, warmLatencyMs: latency.value } };
