@@ -107,3 +107,70 @@ portable derivatives and refuses to overwrite an existing export. The original
 September 16 JSON and preregistration documents remain unchanged. See
 `evidence/h0/ornith-9b-cv-review-2026-09-17/README.md` and the September 17 protocol
 clarification for evidence, limitations and unresolved design decisions.
+
+### Qualified, recoverable experiment (2026-09-18)
+
+The new [protocol](../../docs/planning/final/phase-3-h0-evidence-utility/lora-experiments-2026-09-08/ornith-9b-qualified-2026-09-18.md)
+uses the 31 verified cases, four folds of six independent groups, and 186 paired
+results. It has separate binary execution and benefit verdicts. Historical
+commands above retain their closed behavior.
+
+`qualified.py audit` rechecks saved admission receipts and model artifacts, builds
+the prospective folds, and estimates storage without loading a model or changing
+services. On the inspected host, the reservation is two **56 GiB** images, on
+different physical disks, plus two GiB free outside each image. None of the
+candidate disks currently meets this requirement. This is a launch blocker.
+
+Once space is available, choose new mount paths on those disks. The examples
+below do not authorize deleting files to make space:
+
+```sh
+python3 experiments/lora/qualified.py audit
+sudo python3 experiments/lora/qualified.py provision --replicas /mnt/ssd1/qualified /mnt/nvme1/qualified
+sudo python3 experiments/lora/qualified.py install-service --replicas /mnt/ssd1/qualified /mnt/nvme1/qualified
+sudo python3 experiments/lora/qualified.py preflight --check all --replicas /mnt/ssd1/qualified /mnt/nvme1/qualified
+python3 experiments/lora/qualified.py status --replicas /mnt/ssd1/qualified /mnt/nvme1/qualified
+```
+
+Provisioning only formats new private image files. Installation enables a
+persistent unit and its mount units; it does not start a scored run. Preflight
+runs under that unit with a shared 48-hour charged budget. The reboot check arms
+a durable marker; a controlled host reboot must then exercise the enabled unit.
+The VM power-cut check is separate and requires an explicitly selected disposable
+guest with Python, SSH access, and matching ext4 storage:
+
+```sh
+sudo python3 experiments/lora/qualified.py preflight --check power-loss --vm DISPOSABLE_DOMAIN --ssh-host DISPOSABLE_SSH_ALIAS --replicas /mnt/ssd1/qualified /mnt/nvme1/qualified
+sudo python3 experiments/lora/qualified.py start --replicas /mnt/ssd1/qualified /mnt/nvme1/qualified
+```
+
+The power test forcibly stops and restarts that VM six times. Its SSH DMI UUID
+must match the libvirt domain. It never powers off the experiment host. `start`
+refuses missing/stale qualifications, shared physical disks, insufficient
+capacity, environment drift, a different registration, or a terminal run.
+
+`resume` restarts the same registered experiment and ledger. Restore the previous
+committed optimizer update or request; partially accumulated gradients and
+unknown-delivery requests are replayed. Never resample a committed answer.
+Persistent mechanical faults stop after bounded retries. Status remains
+resumable until the run completes or the budget produces an execution failure;
+an incomplete run has no benefit verdict.
+
+After one disk fails, stop the unit, supply a new backing image on another disk,
+and rebuild the same registered mount path:
+
+```sh
+sudo python3 experiments/lora/qualified.py restore-replica --target /mnt/ssd1/qualified --replacement-image /mnt/NEW_DISK/qualified.ext4 --replicas /mnt/ssd1/qualified /mnt/nvme1/qualified
+sudo python3 experiments/lora/qualified.py resume --replicas /mnt/ssd1/qualified /mnt/nvme1/qualified
+```
+
+The survivor must verify, the target must be empty/unmounted, and the replacement
+must be a different physical disk. The command preserves state and budget,
+updates the generated mount unit, and never overwrites an existing image.
+
+CPU checks: `python3 -m unittest discover -s experiments/lora -p test_qualified.py`
+and the same command with `python3 -O`. Run the complete Python suite with the
+pinned venv to include the real Torch optimizer/RNG checks. These checks do not
+claim that the GPU rehearsal, endurance, reboot, full-filesystem, disk-restore or
+VM power-cut qualifications have run. No new dependency is required for the
+coordinator; VM qualification additionally uses the host's libvirt tools.

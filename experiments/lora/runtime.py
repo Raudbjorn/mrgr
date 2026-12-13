@@ -32,6 +32,11 @@ def save(path, value):
         f.flush()
         os.fsync(f.fileno())
     temp.replace(path)
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
 
 def read(path):
     return json.loads(Path(path).read_text())

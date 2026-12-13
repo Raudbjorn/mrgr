@@ -122,8 +122,10 @@ def decode(text, candidates):
             value[key] = item
         return value
     value = json.loads(text, object_pairs_hook=unique)
-    assert isinstance(value, dict) and set(value) == {'choice'}
-    assert isinstance(value['choice'], str) and value['choice'] in [*candidates, 'halt']
+    if not isinstance(value, dict) or set(value) != {'choice'}:
+        raise ValueError('expected exactly one choice key')
+    if not isinstance(value['choice'], str) or value['choice'] not in [*candidates, 'halt']:
+        raise ValueError('unknown candidate ID')
     return value['choice']
 
 
