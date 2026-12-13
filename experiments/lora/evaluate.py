@@ -9,6 +9,7 @@ from urllib.error import HTTPError
 from urllib.request import Request,urlopen
 from runtime import read,save,digest
 from pilot import decode
+from durable import require
 
 URL='http://127.0.0.1:8089'
 ALIAS='ornith-9b-selector'
@@ -33,9 +34,9 @@ def schedule(examples,repeats,seed):
 
 
 def classify(body,labels):
-    assert len(body['choices'])==1,'choice count'
+    require(len(body['choices'])==1,'choice count')
     usage=body['usage']
-    assert all(isinstance(usage.get(k),int) and usage[k]>=0 for k in ['prompt_tokens','completion_tokens']),'missing token accounting'
+    require(all(type(usage.get(k)) is int and usage[k]>=0 for k in ['prompt_tokens','completion_tokens']),'missing token accounting')
     choice=body['choices'][0];reason=choice.get('finish_reason')
     result={'finish_reason':reason,'usage':usage,'success':False}
     if reason=='length':return result|{'outcome':'format-failure','reason':'truncated'}
@@ -47,7 +48,10 @@ def classify(body,labels):
 
 
 class Server:
-    def __init__(self,r,base,adapter):self.r=r;self.base=base;self.adapter=adapter;self.process=None;self.launches=0
+    def __init__(self,r,base,adapter,binary='/usr/bin/llama-server'):
+        self.r=r;self.base=base;self.adapter=adapter;self.process=None
+        self.launches=max([int(p.stem.split('-')[-1]) for p in r.glob('server-*.log')]+[0])
+        self.binary=binary
     def stop(self):
         if self.process is not None:
             self.process.terminate()
@@ -56,23 +60,23 @@ class Server:
             self.log.close();self.process=None
     def start(self,with_adapter=True):
         self.stop();self.launches+=1
-        args=['/usr/bin/llama-server','--model',str(self.base),'--alias',ALIAS,'--ctx-size','32768','--parallel','1','--fit','on','--fit-target','1024','--flash-attn','off','--threads','12','--threads-batch','12','--jinja','--chat-template-kwargs','{"enable_thinking":false}','--no-context-shift','--metrics','--host','127.0.0.1','--port','8089','--timeout','7500']
+        args=[str(self.binary),'--model',str(self.base),'--alias',ALIAS,'--ctx-size','32768','--parallel','1','--fit','on','--fit-target','1024','--flash-attn','off','--threads','12','--threads-batch','12','--jinja','--chat-template-kwargs','{"enable_thinking":false}','--no-context-shift','--metrics','--host','127.0.0.1','--port','8089','--timeout','7500']
         if with_adapter:args+=['--lora',str(self.adapter),'--lora-init-without-apply']
         self.log=(self.r/f'server-{self.launches}.log').open('ab')
         self.process=subprocess.Popen(args,stdout=self.log,stderr=subprocess.STDOUT)
         deadline=time.monotonic()+300
         while True:
-            assert self.process.poll() is None,'server exited during load'
+            require(self.process.poll() is None,'server exited during load')
             try:
                 if api('/health')['status']=='ok':break
             except OSError:pass
-            assert time.monotonic()<deadline,'server readiness timeout'
+            require(time.monotonic()<deadline,'server readiness timeout')
             time.sleep(2)
         props=api('/props');save(self.r/f'server-{self.launches}.json',{'args':args,'props':props,'models':api('/v1/models'),'slots':api('/slots'),'adapters':api('/lora-adapters')})
-        assert ALIAS in [m['id'] for m in api('/v1/models')['data']]
-        assert props['default_generation_settings']['n_ctx']==32768
-        assert len(api('/slots'))==1
-        if with_adapter:assert len(api('/lora-adapters'))==1
+        require(ALIAS in [m['id'] for m in api('/v1/models')['data']], 'served alias mismatch')
+        require(props['default_generation_settings']['n_ctx']==32768, 'context mismatch')
+        require(len(api('/slots'))==1, 'slot count mismatch')
+        if with_adapter:require(len(api('/lora-adapters'))==1, 'adapter count mismatch')
     def scale(self,value):api('/lora-adapters',[{'id':0,'scale':value}])
 
 
